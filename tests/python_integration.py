@@ -91,14 +91,18 @@ class PythonAPIIntegration(unittest.TestCase):
         code, order = self.order(product, 2, uuid.uuid4().hex)
         self.assertEqual(code, 200, order)
         order_id = order["data"]["orderID"]
-        first = self.chat(f"查询订单 {order_id}")
-        conversation = first["conversationId"]
-        prepared = self.chat("取消刚才那单", conversation)
+        prepared = self.chat(f"取消订单 {order_id}")
+        conversation = prepared["conversationId"]
         self.assertEqual(prepared["confirmation"]["orderId"], order_id)
         status = self.chat("刚才那单已经取消了吗？", conversation)
         self.assertEqual(status["toolCalls"][0]["name"], "get_order_status")
         self.assertEqual(status["toolCalls"][0]["result"]["status"], 0)
         self.assertNotIn("confirmation", status)
+
+        repeated = self.chat("刚才那单已经取消了吗？", conversation)
+        self.assertEqual(repeated["taskStatus"], "handoff")
+        self.assertEqual(repeated["handoff"]["reason"], "repeated_tool_call")
+        self.assertEqual(repeated["toolCalls"], [])
         self.assertEqual(self.stock(product), 4)
 
         confirmation = {"conversationId": conversation, "token": prepared["confirmation"]["token"]}
