@@ -1,0 +1,150 @@
+{% extends "shared/layout.html" %}
+{% block content %}
+<section class="content-grid">
+    <section class="panel">
+        <div class="panel-head">
+            <div>
+                <p class="eyebrow">Product Overview</p>
+                <h2>商品管理总览</h2>
+            </div>
+            <span id="product-count" class="badge">当前共 {{ products | length }} 个商品</span>
+        </div>
+
+        <div class="panel-banner">
+            <img src="/assets/img/product-badge.svg" alt="商品管理标识">
+            <p>
+                登录后可以新增、编辑、删除商品；所有写操作都会携带 Bearer Token 走同一套后端鉴权与缓存失效逻辑。
+            </p>
+        </div>
+
+        <div class="table-wrap">
+            <table class="product-table">
+                <thead>
+                <tr>
+                    <th>ID</th>
+                    <th>商品名称</th>
+                    <th class="nowrap-col">库存</th>
+                    <th>图片</th>
+                    <th>图片地址</th>
+                    <th>商品链接</th>
+                    <th class="nowrap-col">当前状态</th>
+                    <th class="nowrap-col">操作</th>
+                </tr>
+                </thead>
+                <tbody>
+                {% for product in products %}
+                <tr>
+                    <td>{{ product.id }}</td>
+                    <td>{{ product.productName }}</td>
+                    <td class="nowrap-col">{{ product.productNum }}</td>
+                    <td>
+                        {% if product.productImage %}
+                        <a href="{{ product.productImage | external_url }}" target="_blank" rel="noreferrer" class="preview-link">
+                            <img class="product-thumb" src="{{ product.productImage | external_url }}" alt="{{ product.productName }}">
+                        </a>
+                        {% else %}
+                        <span class="muted-text">暂无图片</span>
+                        {% endif %}
+                    </td>
+                    <td class="cell-break">
+                        {% if product.productImage %}
+                        <a href="{{ product.productImage | external_url }}" target="_blank" rel="noreferrer" class="external-link">{{ product.productImage }}</a>
+                        {% else %}
+                        <span class="muted-text">暂无图片地址</span>
+                        {% endif %}
+                    </td>
+                    <td class="cell-break">
+                        {% if product.productUrl %}
+                        <a href="{{ product.productUrl | external_url }}" target="_blank" rel="noreferrer" class="external-link">查看商品</a>
+                        <div class="sub-link">{{ product.productUrl }}</div>
+                        {% else %}
+                        <span class="muted-text">暂无商品链接</span>
+                        {% endif %}
+                    </td>
+                    <td class="nowrap-col">
+                        {% if product.productNum > 0 %}
+                        <span class="badge">可售</span>
+                        {% else %}
+                        <span class="badge">缺货</span>
+                        {% endif %}
+                    </td>
+                    <td class="nowrap-col">
+                        <button
+                                class="action-btn js-edit-product"
+                                type="button"
+                                data-id="{{ product.id }}"
+                                data-name="{{ product.productName }}"
+                                data-num="{{ product.productNum }}"
+                                data-image="{{ product.productImage }}"
+                                data-url="{{ product.productUrl }}">
+                            编辑
+                        </button>
+                        <button class="action-btn danger-btn js-delete-product" type="button" data-id="{{ product.id }}" data-name="{{ product.productName }}">删除</button>
+                    </td>
+                </tr>
+                {% else %}
+                <tr>
+                    <td colspan="8" class="empty-row">
+                        <img class="empty-illustration" src="/assets/img/empty-product.svg" alt="暂无商品">
+                        <span>当前数据库里还没有商品数据</span>
+                    </td>
+                </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </section>
+
+    <aside class="panel edit-panel">
+        <div class="panel-head">
+            <div>
+                <p class="eyebrow">Product Editor</p>
+                <h2>新增或编辑商品</h2>
+            </div>
+        </div>
+
+        <form id="product-update-form" class="product-form" method="post" action="/product/update">
+            <label>
+                <span>商品 ID</span>
+                <input type="number" name="id" id="product-id" placeholder="先点击左侧编辑按钮自动带入" required>
+            </label>
+
+            <label>
+                <span>商品名称</span>
+                <input type="text" name="productName" id="product-name" placeholder="请输入商品名称" required>
+            </label>
+
+            <label>
+                <span>商品库存</span>
+                <input type="number" name="productNum" id="product-num" min="0" placeholder="请输入库存数量" required>
+            </label>
+
+            <label>
+                <span>商品图片地址</span>
+                <input type="text" name="productImage" id="product-image" placeholder="请输入图片 URL">
+            </label>
+
+            <label>
+                <span>商品跳转地址</span>
+                <input type="text" name="productUrl" id="product-url" placeholder="请输入详情 URL">
+            </label>
+
+            <div class="form-actions">
+                <button class="submit-btn" type="submit">提交修改</button>
+            </div>
+            <p id="form-message" class="form-message"></p>
+        </form>
+        <div class="product-form form-separator">
+            <button id="show-create-product" class="action-btn" type="button">切换到新增商品</button>
+        </div>
+        <form id="product-create-form" class="product-form" method="post" action="/product/create" hidden>
+            <label><span>商品名称</span><input type="text" name="productName" required></label>
+            <label><span>初始库存</span><input type="number" name="productNum" min="0" value="0" required></label>
+            <label><span>商品图片地址</span><input type="url" name="productImage" placeholder="https://example.com/image.png" required></label>
+            <label><span>商品链接</span><input type="url" name="productUrl" placeholder="https://example.com/product" required></label>
+            <div class="form-actions"><button class="submit-btn" type="submit">创建商品</button></div>
+            <p id="product-create-message" class="form-message"></p>
+        </form>
+    </aside>
+</section>
+{% endblock %}

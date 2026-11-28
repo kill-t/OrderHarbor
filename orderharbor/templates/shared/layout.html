@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta http-equiv="X-UA-Compatible" content="IE=edge">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ title | default("商品后台管理") }} | OrderHarbor</title>
+    <link rel="stylesheet" href="/assets/css/product.css">
+</head>
+<body>
+<div class="page-shell">
+    <header class="topbar">
+        <div>
+            <p class="eyebrow">OrderHarbor</p>
+            <h1>商品后台管理</h1>
+        </div>
+        <nav class="topbar-nav">
+            <a href="/agent">AI 客服</a>
+            <a href="/product/all">商品</a>
+            <a href="/order">订单</a>
+            <a href="/user">用户</a>
+            <span id="auth-status" class="auth-status">未登录</span>
+            <button id="logout-btn" class="action-btn logout-btn" type="button" hidden>退出</button>
+        </nav>
+    </header>
+
+    <main class="page-content">
+        {% block content %}{% endblock %}
+    </main>
+</div>
+
+<script src="/assets/lib/dom-helper.js"></script>
+<script src="/assets/js/product.js"></script>
+<script src="/assets/js/user.js"></script>
+<script src="/assets/js/order.js"></script>
+<script src="/assets/js/agent.js"></script>
+</body>
+</html>
