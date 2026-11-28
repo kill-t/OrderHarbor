@@ -22,10 +22,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from orderharbor.agent.context import STRATEGIES, compact_json
+from orderharbor.agent.evaluation import DEFAULT_LIVE_BUDGET, EVALUATION_BUDGET_HEADER, reported_tokens
 from orderharbor.agent.knowledge.bm25 import Knowledge, fuse_ranks
 from orderharbor.agent.models import ChatRequest
 from orderharbor.agent.provider import ModelGateway
-from orderharbor.agent.routing import Facts, explicit_order, rule_decision
+from orderharbor.agent.routing import explicit_order, rule_decision
+from orderharbor.agent.state import Facts
 from orderharbor.agent.service import AgentService
 from orderharbor.agent.sessions import Sessions
 from orderharbor.agent.tools import TOOLS, AgentTools
@@ -330,16 +332,17 @@ async def scripted_run(repetitions):
 
 
 def token_breakdown(attempts):
-    totals = dict(inputTokens=0, outputTokens=0, totalTokens=0, unknownUsageAttempts=0)
+    totals = dict(inputTokens=0, outputTokens=0, totalTokens=0, unknownUsageAttempts=0,
+                  reservedUnknownTokens=0, chargedTokens=0)
     for attempt in attempts:
         usage = attempt["usage"]
-        total = usage.get("totalTokens")
-        if total is None and "inputTokens" in usage and "outputTokens" in usage:
-            total = usage["inputTokens"] + usage["outputTokens"]
+        total = reported_tokens(usage)
         totals["inputTokens"] += usage.get("inputTokens", 0)
         totals["outputTokens"] += usage.get("outputTokens", 0)
         totals["totalTokens"] += total or 0
         totals["unknownUsageAttempts"] += total is None
+        totals["reservedUnknownTokens"] += attempt.get("reservedTokens", 0) if total is None else 0
+        totals["chargedTokens"] += attempt.get("chargedTokens", total or 0)
     return totals
 
 
@@ -389,13 +392,17 @@ def open_checkpoint(path, manifest):
     return {"manifest": manifest, "inFlight": None, "turns": {}}
 
 
-async def fetch_turn(client, progress, path, case, case_run, index, turn, conversation):
+async def fetch_turn(client, progress, path, case, case_run, index, turn, conversation, remaining_budget):
     request_id = uuid.uuid4().hex
-    progress["inFlight"] = {"caseRun": case_run, "turn": index, "requestId": request_id}
+    progress["inFlight"] = {"caseRun": case_run, "turn": index, "requestId": request_id,
+                            "unreconciledBudget": remaining_budget}
     save_checkpoint(path, progress)
     started = time.monotonic()
+    headers = {"X-Request-ID": request_id, "X-OrderPilot-Evaluation": "1"}
+    if remaining_budget is not None:
+        headers[EVALUATION_BUDGET_HEADER] = str(remaining_budget)
     reply = await client.post("/agent/chat", json={"message": turn["user"], "conversationId": conversation},
-                              headers={"X-Request-ID": request_id, "X-OrderPilot-Evaluation": "1"})
+                              headers=headers)
     payload = reply.json()
     data = payload["data"] if reply.is_success else None
     evaluation = (data if data is not None else payload).get("evaluation")
@@ -403,6 +410,8 @@ async def fetch_turn(client, progress, path, case, case_run, index, turn, conver
         raise ValueError(f"request {request_id} returned no evaluation ledger")
     record = {"turn": index, "requestId": request_id, "httpStatus": reply.status_code,
               "latencyMs": round((time.monotonic() - started) * 1000, 2), "attempts": evaluation["attempts"]}
+    if evaluation.get("budgetBlocked"):
+        record["budgetBlocked"] = evaluation["budgetBlocked"]
     if data is None:
         record.update(error=True, passed=False, toolPathMatched=False, steps=0, toolSuccesses=0)
     else:
@@ -438,7 +447,8 @@ def report_replay(manifest, fixture, progress, pause_reason):
     usage_by_kind = {kind: token_breakdown([attempt for attempt in calls if attempt["kind"] == kind])
                      for kind in ("main", "jev", "embedding")}
     return {"dataset": manifest["dataset"], "cases": len(fixture), "repetitions": manifest["repetitions"],
-            **manifest["backend"], "complete": len(results) == len(fixture) * manifest["repetitions"],
+            **manifest["backend"], "complete": pause_reason is None and len(results) == len(fixture) * manifest["repetitions"],
+            "tokenBudget": manifest["tokenBudget"], "chargedTokens": token_breakdown(calls)["chargedTokens"],
             "pauseReason": pause_reason, "usageByKind": usage_by_kind, "results": results,
             "turnLedger": progress["turns"]}
 
@@ -456,12 +466,16 @@ async def replay_cases(client, args, status):
     token = client.headers["Authorization"].removeprefix("Bearer ").split(".", 1)[0]
     user_id = int(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)).split(b".", 1)[0])
     dataset = {"digest": hashlib.sha256(path.read_bytes()).hexdigest(), "cases": [case["id"] for case in fixture]}
-    manifest = {"schema": 2, "dataset": f"{args.fixture}:{hashlib.sha256(compact_json(dataset).encode()).hexdigest()}",
+    live = status["mode"] != "demo" or status.get("jevExternal") or status.get("knowledgeMode") == "pgvector_rrf"
+    budget = args.max_tokens if args.max_tokens is not None else (DEFAULT_LIVE_BUDGET if live else None)
+    manifest = {"schema": 3, "dataset": f"{args.fixture}:{hashlib.sha256(compact_json(dataset).encode()).hexdigest()}",
                 "backend": status, "url": hashlib.sha256(args.url.encode()).hexdigest(), "userId": user_id,
-                "repetitions": args.repetitions}
+                "repetitions": args.repetitions, "tokenBudget": budget}
     progress = open_checkpoint(args.checkpoint, manifest)
-    reported_tokens = token_breakdown(attempt for records in progress["turns"].values() for record in records
-                                      for attempt in record["attempts"])["totalTokens"]
+    previous_turns = [record for records in progress["turns"].values() for record in records]
+    if any(record.get("budgetBlocked") for record in previous_turns):
+        return report_replay(manifest, fixture, progress, "external call exceeded remaining token budget")
+    charged = token_breakdown(attempt for record in previous_turns for attempt in record["attempts"])["chargedTokens"]
     submitted = 0
     for run in range(1, args.repetitions + 1):
         for case in fixture:
@@ -473,14 +487,17 @@ async def replay_cases(client, args, status):
             for index in range(len(history), len(turns)):
                 if args.turn_limit and submitted >= args.turn_limit:
                     return report_replay(manifest, fixture, progress, "turn limit reached")
-                if args.max_reported_tokens and reported_tokens >= args.max_reported_tokens:
-                    return report_replay(manifest, fixture, progress, "reported token limit reached")
+                remaining = budget - charged if budget is not None else None
+                if remaining is not None and remaining <= 0:
+                    return report_replay(manifest, fixture, progress, "token budget exhausted")
                 if index and history[-1]["sessionMode"] != "redis":
                     raise ValueError("cannot continue replay without a persistent Redis conversation")
                 conversation = history[-1]["conversationId"] if index else ""
                 record = await fetch_turn(client, progress, args.checkpoint, case, case_run, index + 1, turns[index],
-                                          conversation)
-                reported_tokens += token_breakdown(record["attempts"])["totalTokens"]
+                                          conversation, remaining)
+                charged += token_breakdown(record["attempts"])["chargedTokens"]
+                if record.get("budgetBlocked"):
+                    return report_replay(manifest, fixture, progress, "external call exceeded remaining token budget")
                 submitted += 1
                 history = progress["turns"][case_run]
                 if history[-1].get("error"):
@@ -568,7 +585,8 @@ def main():
             http.add_argument("--checkpoint", type=Path)
             http.add_argument("--case", action="append", help="only replay the selected fixture ID")
             http.add_argument("--turn-limit", type=positive, help="pause after this many new turns")
-            http.add_argument("--max-reported-tokens", type=positive, help="pause between turns at this reported total")
+            http.add_argument("--max-tokens", "--max-reported-tokens", type=positive,
+                              help="reserve budget before every external call (default for live replay: 500000)")
         else:
             http.add_argument("--requests", type=positive, default=100)
             http.add_argument("--concurrency", type=positive, default=8)

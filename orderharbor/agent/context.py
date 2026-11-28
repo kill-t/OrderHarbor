@@ -9,6 +9,16 @@ def compact_json(value) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def summarize_oversized_tools(turn):
+    notice = compact_json({
+        "ok": False, "errorType": "context_budget",
+        "message": "工具结果超过上下文预算，已转为安全摘要。",
+        "nextAction": "handoff",
+    })
+    return [{**message, "content": notice} if message["role"] == "tool" and len(message["content"].encode()) > 256
+            else message for message in turn]
+
+
 def iterate_tools(turn):
     names = {}
     for message in turn:

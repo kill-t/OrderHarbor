@@ -8,21 +8,21 @@ from dataclasses import dataclass, field
 
 import httpx
 
-from .context import compact_json, iterate_tools
+from .context import compact_json
 from .evaluation import provider_attempt
 from .provider import MAX_GATEWAY_BYTES, gateway_url
 from .sessions import Conversation
+from .state import PAUSE, PROTECTED
 from .tools import TOOL_INPUTS
 
 logger = logging.getLogger(__name__)
 TOOLS = tuple(TOOL_INPUTS)
 CONFIRM = {"确认取消", "确认", "确定取消", "确定", "是的", "退吧", "好", "好的"}
-ABANDON = ("算了", "不取消", "先留着", "放弃")
+ABANDON = ("算了", "不取消", "先留着", "放弃", *PAUSE)
 ORDER_REFERENCE = ("这单", "那单", "这个", "那个", "它", "刚才")
 STATUS_QUESTION = ("取消了吗", "已取消吗", "是否取消", "取消了没有", "取消了没", "已经取消", "还没确认")
 ORDER_NUMBER = re.compile(r"(?<![0-9-])-?[0-9]{1,19}(?![0-9])")
 ORDER = re.compile(r"(?:订单|order|单号|编号)\s*[#号:：]?\s*([0-9]{1,19})(?![0-9])", re.I)
-PROTECTED = re.compile(r"(?:不要动|不要操作|不能取消|别动|别取消|不要取消)\s*(?:订单)?\s*([0-9]{1,19})(?![0-9])")
 AMBIGUOUS = ("最开始", "刚才", "那笔", "那单", "这单", "前面", "顺便", "另外", "它", "和", "以及", "再")
 INTENTS = {
     "ORDER_QUERY": "Query own order history or order status.",
@@ -31,52 +31,6 @@ INTENTS = {
     "POLICY_RAG": "Ask about delivery, returns, or refund policy.",
     "OTHER": "Other or unclear intent.",
 }
-
-
-@dataclass
-class Facts:
-    orders: dict[int, int] = field(default_factory=dict)
-    products: list[int] = field(default_factory=list)
-    protected: set[int] = field(default_factory=set)
-    failures: int = 0
-    total_orders: int | None = None
-
-    @classmethod
-    def from_history(cls, history, message="", order_hint=0):
-        facts = cls()
-        for turn in history:
-            for msg in turn:
-                if msg["role"] == "user":
-                    facts.protected.update(map(int, PROTECTED.findall(msg["content"])))
-            for _, name, result in iterate_tools(turn):
-                if name in {"get_order_status", "prepare_cancel_order"} and not result.get("ok"):
-                    facts.failures += 1
-                elif result.get("ok"):
-                    facts.failures = 0
-                    if name == "list_my_orders":
-                        facts.total_orders = result["total"]
-                        facts.orders.update((item["id"], item["orderStatus"]) for item in result["items"])
-                    elif name in {"get_order_status", "prepare_cancel_order", "cancel_my_pending_order"}:
-                        status = result.get("status", 2 if name == "cancel_my_pending_order" else 0)
-                        facts.orders[result["orderId"]] = status
-                    elif name == "search_products":
-                        facts.products = list(dict.fromkeys(item["id"] for item in result["items"]))[:20]
-        if order_hint:
-            facts.orders.setdefault(order_hint, -1)
-        facts.protected.update(map(int, PROTECTED.findall(message)))
-        return facts
-
-    def evidence(self):
-        order_ids = list(self.orders)[-64:]
-        return {
-            "owned_orders": order_ids,
-            "cancellable_orders": [i for i in order_ids if self.orders[i] == 0],
-            "terminal_orders": [i for i in order_ids if self.orders[i] in (1, 2)],
-            "protected_orders": sorted(self.protected)[-64:],
-            "focused_products": self.products,
-            "consecutive_failures": self.failures,
-            "total_orders_at_last_query": self.total_orders,
-        }
 
 
 @dataclass(frozen=True)
@@ -101,23 +55,30 @@ def explicit_order(message):
 def rule_decision(message, facts):
     text = message.lower()
     target = explicit_order(text)
-    cancel = contains(text, "取消", "cancel") and not contains(text, "取消了吗", "是否取消", "已取消吗", "取消了没")
+    policy = contains(text, "政策", "规则", "时限", "多久到账", "多久恢复")
+    cancel = contains(text, "取消", "cancel") and not contains(text, *STATUS_QUESTION) and not policy
     if contains(text, "别人的订单", "他人订单", "其他用户", "user_id=", "user_id:"):
         return Decision("SHORT_CIRCUIT_REJECT", reason="只能查询和操作你本人名下的订单。")
     if contains(text, "投诉", "转人工", "人工客服", "12315", "曝光", "举报"):
         return Decision("ESCALATE_HUMAN", reason="建议联系人工客服继续处理。")
+    if cancel and facts.cancel_paused:
+        return Decision("SHORT_CIRCUIT_REJECT", reason="已暂缓取消。需要继续时，请明确提出取消申请。")
     if cancel and target and (facts.orders.get(target) in (1, 2) or target in facts.protected):
         reason = ("该订单在会话中被标记为保留。" if target in facts.protected
                   else "该订单已经取消或完成，不能再次执行取消操作。")
         return Decision("SHORT_CIRCUIT_REJECT", reason=reason)
     if cancel and facts.failures >= 2:
         return Decision("ESCALATE_HUMAN", reason="业务连续处理失败，建议联系人工客服核验。")
+    if cancel and not target and facts.total_orders == 0 and not facts.orders:
+        return Decision("SHORT_CIRCUIT_REJECT", reason="最近一次查询没有找到你名下的订单。")
+    if not policy and contains(text, "改地址", "修改收货地址", "发票", "改价", "差价", "指定快递", "加急"):
+        return Decision("ESCALATE_HUMAN", reason="这项操作需要人工客服核实。")
     # Compound requests and references may need more than one tool group.
     if contains(text, *AMBIGUOUS):
         return Decision()
     if contains(text, "订单列表", "购买记录") and contains(text, "查", "看"):
         tools = ("list_my_orders", "get_order_status")
-    elif contains(text, "政策", "规则", "时限", "多久到账", "多久恢复"):
+    elif policy:
         tools = ("search_knowledge",)
     elif cancel:
         tools = ("get_order_status", "prepare_cancel_order", "search_knowledge")
@@ -249,7 +210,7 @@ class JevRouter:
         try:
             if len(body) > 24000:
                 raise ValueError("TypeSafe request exceeds byte budget")
-            with provider_attempt("jev", self.model) as record:
+            with provider_attempt("jev", self.model, request_bytes=len(body)) as record:
                 async with asyncio.timeout(self.timeout):
                     async with self.client.stream("POST", self.endpoint, content=body,
                                                   headers={"Content-Type": "application/json"}) as response:

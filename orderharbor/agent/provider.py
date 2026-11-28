@@ -8,7 +8,7 @@ import httpx
 import tiktoken
 from starlette.concurrency import run_in_threadpool
 
-from .context import STRATEGIES, compact_json, context_parts
+from .context import STRATEGIES, compact_json, context_parts, summarize_oversized_tools
 from .evaluation import completion_usage, provider_attempt
 from ..http import APIError
 
@@ -83,6 +83,7 @@ class ModelGateway:
     def envelope(self, history: list[list[dict]], active: list[dict], tools: list[dict], state: str = "") -> dict:
         encoding = tiktoken.get_encoding(self.encoding)
         history, active, notes = context_parts(history, active, state, self.strategy)
+        compacted = False
         while True:
             system = {"role": "system", "content": "\n".join([SYSTEM_PROMPT, *notes])}
             messages = [system] + [message for turn in history for message in turn] + active
@@ -95,6 +96,11 @@ class ModelGateway:
                 history = history[1:]
             elif len(notes) > 1:
                 notes = notes[:1]
+            elif not compacted:
+                active = summarize_oversized_tools(active)
+                compacted = True
+            elif notes:
+                notes = []
             else:
                 raise APIError(502, "AI request exceeds the configured context budget")
 
@@ -104,9 +110,10 @@ class ModelGateway:
         if urlsplit(self.endpoint).hostname == "api.deepseek.com":
             # Keep the stateless tool protocol in non-thinking mode.
             body["thinking"] = {"type": "disabled"}
+        request_bytes = len(compact_json(body).encode())
         for attempt in range(self.max_retries + 1):
             try:
-                with provider_attempt("main", self.status["model"], attempt + 1) as record:
+                with provider_attempt("main", self.status["model"], attempt + 1, request_bytes=request_bytes) as record:
                     message, usage = await self._send(body, record)
                 return Completion(message, usage, attempt)
             except APIError as error:

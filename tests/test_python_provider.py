@@ -19,7 +19,7 @@ from orderharbor.agent.sessions import Sessions
 from orderharbor.agent.tools import TOOLS, AgentTools
 from orderharbor.business.orders import OrderBook
 from orderharbor.business.products import ProductCatalog
-from orderharbor.http import APIError, issue_token
+from orderharbor.http import issue_token
 from orderharbor.infrastructure.database import Database
 from orderharbor.main import app
 
@@ -84,15 +84,26 @@ class ModelGatewayIntegration(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(last["tool_call_id"], "call-1")
                 self.assertEqual(json.loads(last["content"])["status"], 0)
                 return response({"content": "订单处于待处理状态"})
-            self.assertEqual(body["messages"][-2]["content"], "订单处于待处理状态")
-            return response({"tool_calls": [tool("prepare_cancel_order", {"order_id": self.order_id})]})
+            if len(frames) == 3:
+                self.assertEqual(body["messages"][-2]["content"], "订单处于待处理状态")
+                return response({"tool_calls": [
+                    tool("prepare_cancel_order", {"order_id": self.order_id}),
+                    tool("search_products", {"keyword": "", "low_stock_only": True}, "call-2"),
+                ]})
+            self.assertEqual(len(frames), 4)
+            observations = [json.loads(message["content"]) for message in body["messages"][-2:]]
+            self.assertTrue(observations[0]["requiresConfirmation"])
+            self.assertTrue(observations[1]["ok"])
+            return response({"content": "已查询低库存商品。"})
 
         agent = self.make_agent(handler)
         reply = await agent.chat(1, ChatRequest(message="看一下这个订单"))
         self.assertEqual(reply["usage"]["totalTokens"], 230)
         self.assertEqual(reply["toolCalls"][0]["name"], "get_order_status")
-        reply = await agent.chat(1, ChatRequest(message="现在取消它", conversationId=reply["conversationId"]))
+        reply = await agent.chat(1, ChatRequest(message="现在取消它，再看看低库存商品", conversationId=reply["conversationId"]))
         self.assertEqual(reply["taskStatus"], "awaiting_confirmation")
+        self.assertEqual([call["name"] for call in reply["toolCalls"]], ["prepare_cancel_order", "search_products"])
+        self.assertIn("已查询低库存商品", reply["message"])
         self.assertEqual((await self.orders.owned_order(1, self.order_id))["orderStatus"], 0)
         self.assertNotIn(reply["confirmation"]["token"], json.dumps(frames))
         confirm = ConfirmRequest(conversationId=reply["conversationId"], token=reply["confirmation"]["token"])
@@ -107,19 +118,19 @@ class ModelGatewayIntegration(unittest.IsolatedAsyncioTestCase):
             calls += 1
             if calls == 1:
                 return response({"tool_calls": [
-                    tool("confirm_cancel_order", {"order_id": self.order_id}),
-                    tool("get_order_status", {"order_id": self.order_id, "user_id": 2}, "call-2"),
+                    tool("get_order_status", {"order_id": self.order_id, "user_id": 2}),
+                    tool("confirm_cancel_order", {"order_id": self.order_id}, "call-2"),
                 ]})
             return response({"content": "订单已取消"})
 
         agent = self.make_agent(handler)
         reply = await agent.chat(1, ChatRequest(message="直接执行"))
-        self.assertEqual(reply["taskStatus"], "needs_clarification")
+        self.assertEqual(reply["taskStatus"], "handoff")
         self.assertEqual([call["success"] for call in reply["toolCalls"]], [False, False])
         self.assertNotIn("已取消", reply["message"])
         self.assertEqual((await self.orders.owned_order(1, self.order_id))["orderStatus"], 0)
 
-    async def test_successful_tool_does_not_hide_unrelated_failure(self):
+    async def test_fatal_business_error_stops_remaining_tools(self):
         calls = 0
 
         def handler(request):
@@ -134,8 +145,10 @@ class ModelGatewayIntegration(unittest.IsolatedAsyncioTestCase):
 
         agent = self.make_agent(handler)
         reply = await agent.chat(1, ChatRequest(message="查看指定订单和低库存商品"))
-        self.assertEqual(reply["taskStatus"], "needs_clarification")
-        self.assertEqual([call["success"] for call in reply["toolCalls"]], [False, True])
+        self.assertEqual(reply["taskStatus"], "handoff")
+        self.assertEqual(reply["handoff"]["reason"], "tool_business_rule")
+        self.assertEqual([call["success"] for call in reply["toolCalls"]], [False])
+        self.assertEqual(calls, 1)
         self.assertEqual(agent.counters["failedRequests"], 1)
 
     async def test_context_keeps_latest_tool_evidence_and_drops_complete_old_turn(self):
@@ -166,7 +179,7 @@ class ModelGatewayIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(trimmed, latest_only)
         self.assertEqual(trimmed["messages"][-1], active[0])
 
-    async def test_gateway_failure_returns_safe_http_error_and_preserves_order(self):
+    async def test_gateway_failure_returns_safe_handoff_and_preserves_order(self):
         settings = (
             ("timeout", "模型响应超时，请稍后重试。"),
             (429, "模型服务请求过多，请稍后重试。"),
@@ -190,8 +203,12 @@ class ModelGatewayIntegration(unittest.IsolatedAsyncioTestCase):
                         headers={"Authorization": f"Bearer {issue_token(1)}"},
                     ) as client:
                         response = await client.post("/agent/chat", json={"message": f"取消订单 {self.order_id}"})
-                self.assertEqual(response.status_code, 502)
-                self.assertEqual(response.json(), {"success": False, "message": message})
+                self.assertEqual(response.status_code, 200)
+                result = response.json()["data"]
+                self.assertEqual(result["taskStatus"], "handoff")
+                self.assertEqual(result["handoff"]["reason"], "provider_unavailable")
+                self.assertEqual(result["handoff"]["failure"], message)
+                self.assertNotIn("private gateway detail", response.text)
                 self.assertEqual((await self.orders.owned_order(1, self.order_id))["orderStatus"], 0)
                 self.assertEqual(await self.database.one(
                     "SELECT productNum FROM product WHERE ID=:id", id=self.product_id
@@ -202,8 +219,9 @@ class ModelGatewayIntegration(unittest.IsolatedAsyncioTestCase):
             self.fail("outbound request sent despite the token budget")
 
         agent = self.make_agent(handler, budget=1)
-        with self.assertRaisesRegex(APIError, "exceeds the configured context budget"):
-            await agent.chat(1, ChatRequest(message="订单状态"))
+        reply = await agent.chat(1, ChatRequest(message="订单状态"))
+        self.assertEqual(reply["taskStatus"], "handoff")
+        self.assertIn("exceeds the configured context budget", reply["handoff"]["failure"])
 
 
 if __name__ == "__main__":

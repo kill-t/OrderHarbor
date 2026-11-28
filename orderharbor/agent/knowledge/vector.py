@@ -10,7 +10,7 @@ import asyncpg
 import httpx
 
 from ..context import compact_json
-from ..evaluation import completion_usage, provider_attempt
+from ..evaluation import BudgetExceeded, completion_usage, provider_attempt
 from ..provider import gateway_url
 from .bm25 import BM25, fuse_ranks, rule_units
 
@@ -29,12 +29,13 @@ class EmbeddingGateway:
                                         timeout=20, follow_redirects=False)
 
     async def embed(self, value):
-        with provider_attempt("embedding", self.model) as record:
-            return await self._embed(value, record)
+        body = {"model": self.model, "input": value}
+        with provider_attempt("embedding", self.model, request_bytes=len(compact_json(body).encode())) as record:
+            return await self._embed(body, record)
 
-    async def _embed(self, value, record):
+    async def _embed(self, body, record):
         async with asyncio.timeout(20):
-            async with self.client.stream("POST", self.endpoint, json={"model": self.model, "input": value}) as reply:
+            async with self.client.stream("POST", self.endpoint, json=body) as reply:
                 record["httpStatus"] = reply.status_code
                 reply.raise_for_status()
                 body = bytearray()
@@ -130,12 +131,12 @@ class VectorKnowledge:
         )
         return [dict(row) for row in rows if row["score"] is not None and math.isfinite(row["score"])]
 
-    async def retrieve(self, query, limit=3):
-        limit = min(100, limit if limit > 0 else 3)
+    async def retrieve(self, query, limit=32):
+        limit = min(100, limit if limit > 0 else 32)
         rankings = []
         for result in await asyncio.gather(self.keyword(query, limit * 3), self.vector(query, limit * 3),
                                            return_exceptions=True):
-            if isinstance(result, asyncio.CancelledError):
+            if isinstance(result, (asyncio.CancelledError, BudgetExceeded)):
                 raise result
             if isinstance(result, Exception):
                 logger.warning("Knowledge retrieval branch failed: %s", type(result).__name__)

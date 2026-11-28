@@ -35,4 +35,4 @@ HTTP 回放可选择 `golden`、`challenge`、`trajectory_v1`、`long_context_ch
 
 使用 `--checkpoint` 在每轮后保存进度。重新运行同一命令会保留原 Redis 会话，从下一轮继续。恢复前确认会话未过期，且后端配置和数据库保持相同。用 `--case` 指定场景，`--turn-limit` 限制本次运行的新轮数。若进程在请求已发出、结果尚未保存时中断，先按 Checkpoint 里的请求 ID 核对操作与账单。
 
-报告按轮记录主模型、Jev 和 Embedding 的每次调用、重试、状态码、延迟和返回的 Token。上游没有返回用量时记为未知。`--max-reported-tokens` 在轮次之间检查已报告的总用量，用来暂停下一轮。
+使用 `--max-tokens` 设置回放预算，真实网关评测默认 500000 Token，旧参数 `--max-reported-tokens` 仍可用。每次发出主模型、Jev 或 Embedding 请求前都会预留预算，重试也需要重新预留。报告单独记录上游报告的用量、实际计入预算的用量和预算拦截。上游用量未知时按预留量计入。预算不足时，评测保存进度并暂停。

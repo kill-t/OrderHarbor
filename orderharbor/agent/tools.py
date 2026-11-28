@@ -1,11 +1,14 @@
+import json
 import time
+from dataclasses import dataclass
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from ..http import APIError
 from .context import compact_json
+from .evaluation import BudgetExceeded
 from .sessions import Conversation
 
 STATUS_TEXT = {0: "待处理", 1: "已完成", 2: "已取消"}
@@ -58,9 +61,20 @@ def tool_arguments(name: str, raw: str) -> dict | None:
         return None
 
 
-def trace(name, arguments, result, duration=0):
+def rejected_order_reference(name: str, raw: str) -> dict:
+    if name not in {"get_order_status", "prepare_cancel_order"}:
+        return {}
+    try:
+        arguments = json.loads(raw)
+    except (ValueError, RecursionError):
+        return {}
+    order_id = arguments.get("order_id") if isinstance(arguments, dict) else None
+    return {"order_id": order_id} if type(order_id) is int and -2**63 <= order_id < 2**63 else {}
+
+
+def trace(name, arguments, result, duration=0, **details):
     return {"name": name, "arguments": arguments, "result": result,
-            "durationMs": round(duration * 1000), "success": result["ok"]}
+            "durationMs": round(duration * 1000), "success": result["ok"], **details}
 
 
 def is_transient_read(name, error: OperationalError):
@@ -75,21 +89,74 @@ def model_observation(name, result):
     return compact_json(result)
 
 
+@dataclass
+class ToolExecution:
+    result: dict
+    reply: str
+    confirmation: dict | None = None
+    failure_class: str = ""
+    attempts: int = 1
+
+    @classmethod
+    def failure(cls, code, message, classification, attempts=1):
+        return cls({"ok": False, "error": code}, message, failure_class=classification, attempts=attempts)
+
+    @property
+    def terminal(self):
+        return bool(self.failure_class and self.failure_class != "invalid_arguments")
+
+    def as_trace(self, name, arguments, started):
+        return trace(name, arguments, self.result, time.monotonic() - started,
+                     failureClass=self.failure_class, attempts=self.attempts,
+                     fatalBusinessError=self.failure_class == "business_rule")
+
+    def observation(self, name):
+        if not self.failure_class:
+            return model_observation(name, self.result)
+        return compact_json({**self.result, "errorType": self.failure_class, "message": self.reply,
+                             "recoverable": not self.terminal,
+                             "nextAction": "handoff" if self.terminal else "clarify_or_correct_arguments"})
+
+
+def _tool_failure(error, attempts):
+    if isinstance(error, APIError):
+        replies = {
+            "order not found": "查询没有完成：未找到你名下的这个订单，请核对订单号。",
+            "only pending orders can be cancelled": "操作没有完成：只有待处理订单可以取消。",
+            "this order is marked to be kept": "该订单在会话中被标记为保留。",
+            "order cancellation is paused": "已暂缓取消。需要继续时，请明确提出取消申请。",
+        }
+        if error.status < 500:
+            classification = "business_rule" if error.status in (403, 404, 409) else "invalid_arguments"
+            return ToolExecution.failure(error.message, replies.get(error.message, error.message),
+                                         classification, attempts)
+    if isinstance(error, SQLAlchemyError) and not isinstance(error, OperationalError):
+        return ToolExecution.failure("tool failed", "查询没有完成，请稍后重试。", "service_error", attempts)
+    return ToolExecution.failure("service temporarily unavailable", "查询没有完成：服务暂时不可用，请稍后重试。",
+                                 "transient", attempts)
+
+
 class AgentTools:
     def __init__(self, products, orders, knowledge):
         self.products = products
         self.orders = orders
         self.knowledge = knowledge
 
-    async def execute(self, conversation: Conversation, name, arguments, protected=(), *, retry_reads=False):
-        try:
-            return await self._execute(conversation, name, arguments, protected)
-        except OperationalError as exc:
-            if not retry_reads or not is_transient_read(name, exc):
+    async def execute(self, conversation: Conversation, name, arguments, facts):
+        for attempt in (1, 2):
+            try:
+                result, reply, confirmation = await self._execute(conversation, name, arguments, facts)
+                return ToolExecution(result, reply, confirmation, attempts=attempt)
+            except BudgetExceeded:
                 raise
-        return await self._execute(conversation, name, arguments, protected)
+            except OperationalError as error:
+                if attempt == 1 and is_transient_read(name, error):
+                    continue
+                return _tool_failure(error, attempt)
+            except (APIError, SQLAlchemyError) as error:
+                return _tool_failure(error, attempt)
 
-    async def _execute(self, conversation, name, arguments, protected):
+    async def _execute(self, conversation, name, arguments, facts):
         if name == "search_products":
             page = await self.products.product_page(1, 100, arguments["keyword"], arguments["low_stock_only"])
             items = page["items"]
@@ -106,8 +173,11 @@ class AgentTools:
             return {"ok": True, "items": items, "total": page["total"]}, f'已查询你的订单，共 {page["total"]} 条。', None
 
         order_id = arguments["order_id"]
-        if name == "prepare_cancel_order" and order_id in protected:
-            raise APIError(409, "this order is marked to be kept")
+        if name == "prepare_cancel_order":
+            if facts.cancel_paused:
+                raise APIError(409, "order cancellation is paused")
+            if order_id in facts.protected:
+                raise APIError(409, "this order is marked to be kept")
         try:
             order = await self.orders.owned_order(conversation.user_id, order_id)
         except APIError as exc:
@@ -128,6 +198,12 @@ class AgentTools:
                 f"订单 {order_id} 可以取消。该操作会恢复库存，请点击确认按钮后执行。", confirmation)
 
     async def confirm_cancellation(self, conversation: Conversation, token: str):
+        pending = await conversation.pending()
+        if not pending or pending["token"] != token:
+            raise APIError(400, "confirmation is invalid or expired")
+        _, facts, _ = await conversation.load_context()
+        if facts.cancel_paused or pending["orderId"] in facts.protected:
+            raise APIError(409, "order cancellation is paused" if facts.cancel_paused else "this order is marked to be kept")
         confirmation = await conversation.take_confirmation(token)
         if not confirmation:
             raise APIError(400, "confirmation is invalid or expired")

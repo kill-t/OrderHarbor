@@ -66,7 +66,8 @@ orderharbor/
     routes.py             客服 HTTP 接口
     models.py             对话、确认和重置请求
     service.py            对话编排与二次确认
-    sessions.py           Redis 会话、确认令牌与内存降级
+    sessions.py           Redis 会话、确认令牌、工具去重与内存降级
+    state.py              已核实的订单事实及跨轮状态
     tools.py              工具参数和执行业务
     routing.py            本地规则与 TypeSafe Jev
     provider.py           主模型网关与请求预算

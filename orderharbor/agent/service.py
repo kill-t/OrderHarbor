@@ -2,15 +2,15 @@ import logging
 import time
 from collections import deque
 
-from sqlalchemy.exc import OperationalError
-
 from ..http import APIError
 from .context import compact_json
+from .evaluation import BudgetExceeded
 from .models import ChatRequest, ConfirmRequest
 from .provider import MAX_MODEL_STEPS
-from .routing import ABANDON, CONFIRM, STATUS_QUESTION, Decision, Facts, choose_local_tool
+from .routing import ABANDON, CONFIRM, STATUS_QUESTION, Decision, choose_local_tool
 from .sessions import Conversation, Sessions
-from .tools import TOOLS, AgentTools, is_transient_read, model_observation, tool_arguments, trace
+from .state import PAUSE
+from .tools import TOOL_INPUTS, TOOLS, AgentTools, ToolExecution, model_observation, rejected_order_reference, tool_arguments
 
 logger = logging.getLogger(__name__)
 LOCAL_STATUS = {"provider": "local", "model": "deterministic-demo", "mode": "demo"}
@@ -60,6 +60,7 @@ class AgentService:
             if conversation.mode == "memory" and conversation.id != payload.conversationId:
                 self.counters["memorySessions"] += 1
             result = await self._chat(conversation, message)
+            result["sessionMode"] = conversation.mode
             return result
         finally:
             failed = result is None or result["taskStatus"] in ("failed", "handoff", "needs_clarification")
@@ -97,8 +98,11 @@ class AgentService:
             if abandoned:
                 if self.jev and self.jev.enabled:
                     self.record_route("FAST_PATH_CONFIRM", 0)
-                return await self._save_local_reply(conversation, "放弃取消申请",
+                return await self._save_local_reply(conversation, message.replace(pending["token"], "[REDACTED]"),
                                                    self._response(conversation, "已放弃取消，订单状态未修改。"))
+        if any(term in message for term in PAUSE) and not pending:
+            response = self._response(conversation, "已暂缓取消，订单状态未修改。")
+            return await self._save_local_reply(conversation, message, response)
         if message.strip("。！!，, ") in CONFIRM:
             if not pending:
                 return self._response(conversation, "当前没有有效的取消申请，请先申请取消。",
@@ -116,9 +120,8 @@ class AgentService:
                                               "completedTools": [], "failure": ""})
             return await self._save_local_reply(conversation, message, response)
 
-        history = await conversation.history()
-        order = await conversation.order_hint()
-        facts = Facts.from_history(history, message, order)
+        history, stored, order = await conversation.load_context()
+        facts = stored.for_request(message, order)
         decision = Decision()
         jev_usage = {}
         if self.jev and self.jev.enabled:
@@ -167,19 +170,60 @@ class AgentService:
         if not name:
             return self._response(conversation, "我可以查询商品库存、查看你的订单状态，并在你确认后取消待处理订单。")
         started = time.monotonic()
-        confirmation = None
-        try:
-            result, reply, confirmation = await self.tools.execute(conversation, name, arguments, facts.protected)
-        except APIError as exc:
-            if exc.status >= 500:
-                raise
-            result = {"ok": False, "error": exc.message}
-            reply = ("查询没有完成：未找到你名下的这个订单，请核对订单号。" if exc.status == 404
-                     else "操作没有完成，请核对订单状态和是否需要保留。")
-        extra = {"confirmation": confirmation} if confirmation else {}
-        status = "awaiting_confirmation" if confirmation else "completed" if result["ok"] else "failed"
-        return self._response(conversation, reply, [trace(name, arguments, result, time.monotonic() - started)],
-                             status=status, **extra)
+        reserved = await conversation.reserve_tool(name, arguments)
+        if reserved != 1:
+            reason, failure = self._reservation_failure(reserved)
+            return self._handoff(conversation, message, [], {}, reason, failure)
+        execution = await self.tools.execute(conversation, name, arguments, facts)
+        calls = [execution.as_trace(name, arguments, started)]
+        if execution.terminal:
+            return self._handoff(conversation, message, calls, {},
+                                 self._tool_handoff_reason(execution), execution.reply)
+        if execution.confirmation:
+            return self._response(conversation, execution.reply, calls, status="awaiting_confirmation",
+                                  confirmation=execution.confirmation)
+        return self._response(conversation, execution.reply, calls,
+                              status="completed" if execution.result["ok"] else "needs_clarification")
+
+    @staticmethod
+    def _reservation_failure(reserved):
+        if reserved == -1:
+            return "repeated_tool_call", "重复调用了相同的工具，请稍后重试。"
+        return "tool_rate_limit", "连续工具调用过多，请稍后重试。"
+
+    @staticmethod
+    def _tool_handoff_reason(execution):
+        return "tool_unavailable" if execution.failure_class == "transient" else "tool_" + execution.failure_class
+
+    def _handoff(self, conversation, message, calls, usage, reason, failure):
+        return self._response(
+            conversation, failure + " 建议联系人工客服继续处理；我没有执行订单变更。",
+            calls, status="handoff", usage=usage,
+            handoff={"reason": reason, "goal": message,
+                     "completedTools": [item["name"] for item in calls if item["success"]], "failure": failure},
+        )
+
+    @staticmethod
+    async def _revoke_unshown_confirmation(conversation, confirmation):
+        if confirmation:
+            try:
+                await conversation.take_confirmation(confirmation["token"])
+            except APIError:
+                logger.warning("Could not revoke an unshown confirmation; it will expire")
+
+    async def _finish_model_handoff(self, conversation, message, active, calls, usage, reason, failure, confirmation):
+        await self._revoke_unshown_confirmation(conversation, confirmation)
+        response = self._handoff(conversation, message, calls, usage, reason, failure)
+        active.append({"role": "assistant", "content": response["message"]})
+        await conversation.save_turn(active)
+        response["sessionMode"] = conversation.mode
+        return response
+
+    @staticmethod
+    def _skip_tools(active, calls):
+        for skipped in calls:
+            active.append({"role": "tool", "tool_call_id": skipped["id"],
+                           "content": compact_json({"ok": False, "errorType": "skipped", "nextAction": "handoff"})})
 
     async def _model_chat(self, conversation: Conversation, message, history, order, facts, decision):
         evidence = facts.evidence()
@@ -187,101 +231,106 @@ class AgentService:
             evidence["recent_verified_order"] = order
         if decision.target:
             evidence["reference_candidate"] = decision.target
-        state = compact_json(evidence) if facts.orders or facts.protected or facts.products else ""
+        state = compact_json(evidence) if any(value for value in evidence.values()) or facts.total_orders == 0 else ""
         allowed = [entry for entry in TOOLS if entry["function"]["name"] in decision.tools]
         active = [{"role": "user", "content": message}]
         usage = {}
         calls = []
-        seen = set()
-        failed_tools = set()
+        failures = {}
         confirmation = None
-        handoff = None
-        answer = ""
+        confirmation_reply = ""
         for _ in range(MAX_MODEL_STEPS):
-            completion = await self.gateway.complete(history, active, allowed, state)
+            try:
+                completion = await self.gateway.complete(history, active, allowed, state)
+            except BudgetExceeded:
+                await self._revoke_unshown_confirmation(conversation, confirmation)
+                raise
+            except APIError as error:
+                return await self._finish_model_handoff(
+                    conversation, message, active, calls, usage, "provider_unavailable", error.message, confirmation,
+                )
             self.counters["providerRetries"] += completion.retries
             for name, value in completion.usage.items():
                 usage[name] = (usage.get(name, False) or value) if name == "cacheUsageReported" else usage.get(name, 0) + value
             output = completion.message
-            model_calls = output.get("tool_calls")
+            model_calls = output.get("tool_calls", [])
             if not model_calls:
                 answer = output["content"].strip() or "暂时无法生成回答，请换一种方式描述问题。"
-                if failed_tools:
-                    answer = "工具未能完成请求，请核对订单或联系人工客服。"
+                if failures:
+                    answer = next(failures[call["name"]] for call in reversed(calls) if call["name"] in failures)
+                elif confirmation:
+                    if "取消成功" in answer or "已取消" in answer:
+                        answer = confirmation_reply
+                    elif confirmation_reply not in answer:
+                        answer += "\n" + confirmation_reply
                 elif ("取消成功" in answer or "已取消" in answer) and not any(
                     item["name"] == "get_order_status" and item["result"].get("status") == 2 for item in calls
                 ):
                     answer = "如需取消订单，请提供订单号，核实后可提交取消申请。"
-                break
+                active.append({"role": "assistant", "content": answer})
+                await conversation.save_turn(active)
+                status = "awaiting_confirmation" if confirmation else "answered"
+                if failures:
+                    status = "needs_clarification"
+                extra = {"confirmation": confirmation} if confirmation else {}
+                return self._response(conversation, answer, calls, status=status, usage=usage, **extra)
 
-            assistant_index = len(active)
             active.append(output)
             for index, call in enumerate(model_calls):
                 function = call["function"]
                 name = function["name"]
                 arguments = tool_arguments(name, function["arguments"]) if name in decision.tools else None
                 started = time.monotonic()
-                if arguments is None:
-                    result = {"ok": False, "error": "invalid or unsupported tool"}
+                if name not in TOOL_INPUTS:
+                    execution = ToolExecution.failure("unknown tool", "操作没有完成：暂不支持此请求。", "unsupported")
+                elif arguments is None:
+                    execution = ToolExecution.failure("invalid arguments", "查询没有完成：请求参数无效，请核对后重试。",
+                                                      "invalid_arguments")
+                elif confirmation and name == "prepare_cancel_order":
+                    execution = ToolExecution.failure("confirmation already pending", "请先处理已生成的取消申请。",
+                                                      "invalid_arguments")
                 else:
-                    fingerprint = (name, compact_json(arguments))
-                    if fingerprint in seen:
-                        handoff = {"reason": "repeated_tool_call", "goal": message,
-                                   "completedTools": [item["name"] for item in calls if item["success"]],
-                                   "failure": "模型重复调用相同工具"}
-                        break
-                    seen.add(fingerprint)
-                    if not await conversation.take_tool_slot():
-                        handoff = {"reason": "tool_rate_limit", "goal": message,
-                                   "completedTools": [item["name"] for item in calls if item["success"]],
-                                   "failure": "连续工具调用过多，请稍后重试。"}
-                        break
-                    try:
-                        result, reply, confirmation = await self.tools.execute(
-                            conversation, name, arguments, facts.protected, retry_reads=True,
+                    reserved = await conversation.reserve_tool(name, arguments)
+                    if reserved != 1:
+                        reason, failure = self._reservation_failure(reserved)
+                        self._skip_tools(active, model_calls[index:])
+                        return await self._finish_model_handoff(
+                            conversation, message, active, calls, usage, reason, failure, confirmation,
                         )
-                    except APIError as exc:
-                        if exc.status >= 500:
-                            raise
-                        result = {"ok": False, "error": exc.message}
-                    except OperationalError as exc:
-                        if not is_transient_read(name, exc):
-                            raise
-                        result = {"ok": False, "error": "service temporarily unavailable", "errorType": "transient"}
-                if result["ok"]:
-                    failed_tools.discard(name)
+                    try:
+                        execution = await self.tools.execute(conversation, name, arguments, facts)
+                    except BudgetExceeded:
+                        await self._revoke_unshown_confirmation(conversation, confirmation)
+                        raise
+                traced_arguments = arguments if arguments is not None else rejected_order_reference(name, function["arguments"])
+                calls.append(execution.as_trace(name, traced_arguments, started))
+                active.append({"role": "tool", "tool_call_id": call["id"], "content": execution.observation(name)})
+                if execution.terminal:
+                    self._skip_tools(active, model_calls[index + 1:])
+                    return await self._finish_model_handoff(
+                        conversation, message, active, calls, usage, self._tool_handoff_reason(execution),
+                        execution.reply, confirmation,
+                    )
+                if execution.failure_class:
+                    failures[name] = execution.reply
                 else:
-                    failed_tools.add(name)
-                calls.append(trace(name, arguments or {}, result, time.monotonic() - started))
-                active.append({"role": "tool", "tool_call_id": call["id"], "content": model_observation(name, result)})
-                if confirmation:
-                    answer = reply
-                    # Keep the saved assistant message paired with only processed calls.
-                    active[assistant_index] = {**output, "tool_calls": model_calls[:index + 1]}
-                    break
-            if confirmation or handoff:
-                break
-        else:
-            handoff = {"reason": "tool_step_limit", "goal": message,
-                       "completedTools": [item["name"] for item in calls if item["success"]],
-                       "failure": "达到工具调用上限"}
+                    failures.pop(name, None)
+                if execution.confirmation:
+                    confirmation, confirmation_reply = execution.confirmation, execution.reply
 
-        if handoff:
-            response = self._response(conversation, "建议联系人工客服继续处理。", calls,
-                                     status="handoff", handoff=handoff, usage=usage)
-            return await self._save_local_reply(conversation, message, response)
-        active.append({"role": "assistant", "content": answer})
-        await conversation.save_turn(active)
-        if confirmation:
-            return self._response(conversation, answer, calls, status="awaiting_confirmation",
-                                 confirmation=confirmation, usage=usage)
-        status = "needs_clarification" if failed_tools else "answered"
-        return self._response(conversation, answer, calls, status=status, usage=usage)
+        return await self._finish_model_handoff(
+            conversation, message, active, calls, usage, "max_turns", "达到模型推理轮次上限。", confirmation,
+        )
 
     async def confirm(self, user_id: int, payload: ConfirmRequest):
         if not payload.conversationId or not payload.token:
             raise APIError(400, "confirmation is invalid or expired")
-        conversation = self.sessions.conversation(user_id, payload.conversationId)
+        try:
+            conversation = await self.sessions.open(user_id, payload.conversationId, sensitive=True)
+        except APIError as error:
+            if error.status == 400:
+                raise APIError(400, "confirmation is invalid or expired") from error
+            raise
         return await self._confirm(conversation, payload.token, count_tool=True)
 
     async def _confirm(self, conversation: Conversation, token: str, *, count_tool: bool):
