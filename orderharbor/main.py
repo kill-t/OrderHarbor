@@ -1,70 +1,69 @@
 import logging
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException
-from starlette.responses import RedirectResponse
 from starlette.staticfiles import StaticFiles
-from starlette.templating import Jinja2Templates
 
-from . import agent, routes
-from .evaluation import evaluation_details
-from .http import APIError, RequestMiddleware, current_user, failure, success
-from .jev import JevRouter
-from .knowledge import Knowledge
-from .migrations import migrate_mysql
-from .provider import ModelGateway
-from .storage import Store
-from .vector_knowledge import VectorKnowledge
+from .agent.evaluation import evaluation_details
+from .agent.knowledge.bm25 import Knowledge
+from .agent.knowledge.vector import VectorKnowledge
+from .agent.provider import ModelGateway
+from .agent.routes import router as agent_router
+from .agent.routing import JevRouter
+from .agent.service import AgentService
+from .agent.sessions import Sessions
+from .agent.tools import AgentTools
+from .business import orders, products, users
+from .http import APIError, RequestMiddleware, failure, success
+from .infrastructure.database import Database
+from .infrastructure.migrations import migrate_mysql
+from .web import router as pages_router, templates
 
 PACKAGE = Path(__file__).resolve().parent
 ROOT = PACKAGE.parent
-templates = Jinja2Templates(directory=PACKAGE / "templates")
 logger = logging.getLogger(__name__)
-
-
-def safe_external(value: str) -> str:
-    try:
-        parsed = urlsplit(value)
-    except ValueError:
-        return "#"
-    return value if parsed.scheme.lower() in ("http", "https") and parsed.hostname else "#"
-
-
-templates.env.filters["external_url"] = safe_external
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logging.getLogger("orderharbor").setLevel(logging.INFO)
     async with AsyncExitStack() as stack:
-        store = Store()
-        stack.push_async_callback(store.close)
-        await migrate_mysql(store.db)
+        database = Database()
+        stack.push_async_callback(database.close)
+        await migrate_mysql(database.engine)
+        catalog = products.ProductCatalog(database)
+        order_book = orders.OrderBook(database, catalog)
         gateway = ModelGateway.from_env()
         if gateway is not None:
             stack.push_async_callback(gateway.close)
         jev = JevRouter()
         stack.push_async_callback(jev.close)
-        knowledge = Knowledge(PACKAGE / "data/policies_v2.json")
+        knowledge = Knowledge()
         vector = await VectorKnowledge.from_env(knowledge, ROOT / "db/rag_schema.sql")
         if vector is not None:
             stack.push_async_callback(vector.close)
-        app.state.store = store
-        app.state.agent = agent.AgentService(store, vector or knowledge, gateway, jev)
+        app.state.database = database
+        app.state.users = users.UserAccounts(database)
+        app.state.products = catalog
+        app.state.orders = order_book
+        tools = AgentTools(catalog, order_book, vector or knowledge)
+        app.state.agent = AgentService(tools, Sessions(database.redis), gateway, jev)
         yield
 
 
 app = FastAPI(title="OrderHarbor API", lifespan=lifespan)
 app.add_middleware(RequestMiddleware)
 app.mount("/assets", StaticFiles(directory=PACKAGE / "static"), name="assets")
-app.include_router(routes.router)
-app.include_router(agent.router)
+app.include_router(users.router)
+app.include_router(products.router)
+app.include_router(orders.router)
+app.include_router(agent_router)
+app.include_router(pages_router)
 
 
 @app.exception_handler(APIError)
@@ -102,39 +101,7 @@ async def health():
 @app.get("/ready")
 async def ready(request: Request):
     try:
-        await request.app.state.store.one("SELECT 1")
+        await request.app.state.database.one("SELECT 1")
     except SQLAlchemyError:
         return failure(503, "database unavailable")
     return success("ready")
-
-
-@app.get("/", include_in_schema=False)
-async def home():
-    return RedirectResponse("/agent")
-
-
-@app.get("/user")
-async def user_page(request: Request):
-    return templates.TemplateResponse(request, "user/view.html")
-
-
-@app.get("/order")
-async def order_page(request: Request):
-    if "text/html" not in request.headers.get("Accept", ""):
-        current_user(request)
-    return templates.TemplateResponse(request, "order/view.html")
-
-
-@app.get("/product/all")
-async def product_page(request: Request):
-    if "text/html" not in request.headers.get("Accept", ""):
-        current_user(request)
-    products = await request.app.state.store.all_products()
-    return templates.TemplateResponse(request, "product/view.html", {"products": products})
-
-
-@app.get("/agent")
-async def agent_page(request: Request):
-    if "text/html" not in request.headers.get("Accept", ""):
-        current_user(request)
-    return templates.TemplateResponse(request, "agent/view.html")

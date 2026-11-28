@@ -21,15 +21,17 @@ from sqlalchemy.exc import OperationalError
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from orderharbor.agent import AgentService, ChatRequest
-from orderharbor.context import STRATEGIES, compact_json
+from orderharbor.agent.context import STRATEGIES, compact_json
+from orderharbor.agent.knowledge.bm25 import Knowledge, fuse_ranks
+from orderharbor.agent.models import ChatRequest
+from orderharbor.agent.provider import ModelGateway
+from orderharbor.agent.routing import Facts, explicit_order, rule_decision
+from orderharbor.agent.service import AgentService
+from orderharbor.agent.sessions import Sessions
+from orderharbor.agent.tools import TOOLS, AgentTools
 from orderharbor.http import APIError
-from orderharbor.jev import Facts, explicit_order, rule_decision
-from orderharbor.knowledge import Knowledge, fuse_ranks
-from orderharbor.provider import ModelGateway, TOOLS
 
 FIXTURES = ROOT / "tests/fixtures"
-POLICIES = ROOT / "orderharbor/data/policies_v2.json"
 
 
 def read(path):
@@ -57,7 +59,7 @@ def retrieval_metrics(cases, rankings, threshold, split, kind=None):
 
 
 def evaluate_retrieval():
-    knowledge = Knowledge(POLICIES)
+    knowledge = Knowledge()
     vectors = read(FIXTURES / "retrieval_v2_vectors.json")
     cases = read(FIXTURES / "retrieval_v2.json")
     if cases != vectors["cases"] or knowledge.documents != vectors["documents"]:
@@ -140,7 +142,7 @@ def matched_protocol(messages):
 
 
 async def evaluate_context(encoding, budget):
-    knowledge = Knowledge(POLICIES)
+    knowledge = Knowledge()
     path = FIXTURES / "long_context_challenges.json"
     cases = read(path)
     tokenizer = tiktoken.get_encoding(encoding)
@@ -292,7 +294,7 @@ class FixtureStore:
 async def scripted_run(repetitions):
     path = FIXTURES / "trajectory_v1.json"
     cases = read(path)
-    knowledge = Knowledge(POLICIES)
+    knowledge = Knowledge()
     results = []
     for run in range(1, repetitions + 1):
         for case in cases:
@@ -313,7 +315,8 @@ async def scripted_run(repetitions):
                                    transport=httpx.MockTransport(handler))
             started = time.monotonic()
             try:
-                agent = AgentService(FixtureStore(case.get("productFailure", False)), knowledge, gateway)
+                store = FixtureStore(case.get("productFailure", False))
+                agent = AgentService(AgentTools(store, store, knowledge), Sessions(store.cache), gateway)
                 reply = await agent.chat(42, ChatRequest(message=case["input"]))
             finally:
                 await gateway.close()

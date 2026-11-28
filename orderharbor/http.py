@@ -53,6 +53,13 @@ def integer(value: str, name: str, *, positive=False) -> int:
     return number
 
 
+def operation_id(form) -> int:
+    try:
+        return integer(required(form, "id"), "id", positive=True)
+    except APIError as error:
+        raise APIError(400, "id must be a positive integer") from error
+
+
 def pagination(request: Request) -> tuple[int, int]:
     def read(name: str, default: int) -> int:
         try:

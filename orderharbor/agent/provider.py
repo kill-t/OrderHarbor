@@ -2,17 +2,15 @@ import asyncio
 import json
 import os
 from dataclasses import dataclass
-from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 import httpx
 import tiktoken
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from .context import STRATEGIES, compact_json, context_parts
 from .evaluation import completion_usage, provider_attempt
-from .http import APIError
+from ..http import APIError
 
 MAX_MODEL_STEPS = 5
 MAX_GATEWAY_BYTES = 1024 * 1024
@@ -23,42 +21,6 @@ SYSTEM_PROMPT = (
     "取消只能准备申请，等待用户按确认按钮或明确确认后才执行。"
     "工具报错时简洁说明，不暴露内部信息。用简洁中文回答。"
 )
-
-
-class ToolInput(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid")
-
-
-class ProductQuery(ToolInput):
-    keyword: Annotated[str, Field(max_length=160)]
-    low_stock_only: bool
-
-
-class KnowledgeQuery(ToolInput):
-    query: Annotated[str, Field(min_length=2, max_length=2000)]
-
-
-class OrderPage(ToolInput):
-    page: Annotated[int, Field(ge=1, le=10**12)]
-    page_size: Literal[10]
-
-
-class OrderTarget(ToolInput):
-    order_id: Annotated[int, Field(gt=0, lt=2**63)]
-
-
-TOOL_INPUTS = {
-    "search_products": ("查询真实库存，可按关键词与低库存筛选", ProductQuery),
-    "search_knowledge": ("检索售后、退款、配送、地址规则", KnowledgeQuery),
-    "list_my_orders": ("分页查询本人订单", OrderPage),
-    "get_order_status": ("查询本人的指定订单", OrderTarget),
-    "prepare_cancel_order": ("为本人待处理订单准备取消申请，需要用户确认", OrderTarget),
-}
-TOOLS = [
-    {"type": "function", "function": {"name": name, "description": description,
-                                     "parameters": model.model_json_schema()}}
-    for name, (description, model) in TOOL_INPUTS.items()
-]
 
 
 def gateway_url(value: str, setting: str) -> str:
@@ -199,13 +161,3 @@ class ModelGateway:
             raise APIError(502, message) from exc
         except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
             raise APIError(502, "模型服务暂时不可用，请稍后重试。") from exc
-
-
-def tool_arguments(name: str, raw: str) -> dict | None:
-    item = TOOL_INPUTS.get(name)
-    if item is None:
-        return None
-    try:
-        return item[1].model_validate_json(raw).model_dump()
-    except ValidationError:
-        return None

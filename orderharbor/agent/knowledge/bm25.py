@@ -5,6 +5,7 @@ from collections import Counter
 from pathlib import Path
 
 TOKEN_RUNS = re.compile(r"[A-Za-z0-9-]+|[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")
+POLICY_CORPUS = Path(__file__).with_name("policies_v2.json")
 
 
 def terms(value: str):
@@ -21,7 +22,7 @@ def terms(value: str):
 class Knowledge:
     mode = "bm25"
 
-    def __init__(self, corpus: Path):
+    def __init__(self, corpus: Path = POLICY_CORPUS):
         self.documents = json.loads(corpus.read_text(encoding="utf-8"))
         self.index = BM25([
             {"documentId": f'{document["ID"]}#{index}', "title": document["Title"],

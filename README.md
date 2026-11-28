@@ -59,16 +59,27 @@ Windows 也可以用 `./start-local.ps1` 启动、`./stop-local.ps1` 停止，�
 | `GET /agent/metrics` | 请求、工具、Token 与路由计数 |
 
 ```text
-orderharbor/main.py          FastAPI 入口、页面和健康检查
-orderharbor/routes.py        用户、商品、订单 API
-orderharbor/storage.py       MySQL 事务与 Redis 缓存
-orderharbor/agent.py         客服工具、会话与确认
-orderharbor/provider.py      模型网关与上下文预算
-orderharbor/knowledge.py     BM25 知识检索
-orderharbor/vector_knowledge.py  Embedding、pgvector 与 RRF
-orderharbor/context.py       上下文窗口、工具结果压缩和历史摘要
-orderharbor/jev.py           规则路由与 TypeSafe Jev 客户端
-orderharbor/migrations.py    MySQL 旧表升级
+orderharbor/
+  main.py                 FastAPI 入口与依赖装配
+  web.py                  页面路由与模板
+  agent/
+    routes.py             客服 HTTP 接口
+    models.py             对话、确认和重置请求
+    service.py            对话编排与二次确认
+    sessions.py           Redis 会话、确认令牌与内存降级
+    tools.py              工具参数和执行业务
+    routing.py            本地规则与 TypeSafe Jev
+    provider.py           主模型网关与请求预算
+    context.py            历史压缩与摘要
+    evaluation.py         模型调用计量
+    knowledge/            政策语料、BM25、向量检索与 RRF
+  business/
+    users.py              登录与用户资料
+    products.py           商品、库存与缓存
+    orders.py             下单、订单状态与返库事务
+  infrastructure/
+    database.py           MySQL、Redis 连接和公共查询
+    migrations.py         MySQL 表迁移
 ```
 
 ## 测试

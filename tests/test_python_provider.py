@@ -4,19 +4,24 @@ import json
 import os
 import unittest
 import uuid
-from pathlib import Path
 from unittest.mock import patch
 
 import httpx
 import tiktoken
 from sqlalchemy import text
 
-from orderharbor.agent import AgentService, ChatRequest, ConfirmRequest
+from orderharbor.agent.context import compact_json
+from orderharbor.agent.knowledge.bm25 import Knowledge
+from orderharbor.agent.models import ChatRequest, ConfirmRequest
+from orderharbor.agent.provider import ModelGateway
+from orderharbor.agent.service import AgentService
+from orderharbor.agent.sessions import Sessions
+from orderharbor.agent.tools import TOOLS, AgentTools
+from orderharbor.business.orders import OrderBook
+from orderharbor.business.products import ProductCatalog
 from orderharbor.http import APIError, issue_token
+from orderharbor.infrastructure.database import Database
 from orderharbor.main import app
-from orderharbor.knowledge import Knowledge
-from orderharbor.provider import ModelGateway, TOOLS, compact_json
-from orderharbor.storage import Store
 
 
 def response(message):
@@ -43,22 +48,25 @@ class ModelGatewayIntegration(unittest.IsolatedAsyncioTestCase):
             "REDIS_PORT": os.getenv("PYTHON_TEST_REDIS_PORT", "16379"),
         }
         with patch.dict(os.environ, settings):
-            self.store = Store()
-        self.addAsyncCleanup(self.store.close)
-        self.knowledge = Knowledge(Path(__file__).resolve().parents[1] / "orderharbor/data/policies_v2.json")
-        async with self.store.db.begin() as conn:
+            self.database = Database()
+        self.addAsyncCleanup(self.database.close)
+        self.products = ProductCatalog(self.database)
+        self.orders = OrderBook(self.database, self.products)
+        self.knowledge = Knowledge()
+        async with self.database.engine.begin() as conn:
             product = await conn.execute(text(
                 "INSERT INTO product (productName, productNum, productImage, productUrl) "
                 "VALUES ('Model gateway integration', 3, 'https://example.test/image', 'https://example.test')"
             ))
             self.product_id = product.lastrowid
-        self.order_id = await self.store.create_order(1, self.product_id, 1, uuid.uuid4().hex)
+        self.order_id = await self.orders.create_order(1, self.product_id, 1, uuid.uuid4().hex)
 
     def make_agent(self, handler, budget=12000, timeout=35.0):
         gateway = ModelGateway("mock", "model-test", "https://example.test/v1", "mock-key",
                                transport=httpx.MockTransport(handler), budget=budget, timeout=timeout)
         self.addAsyncCleanup(gateway.close)
-        return AgentService(self.store, self.knowledge, gateway)
+        tools = AgentTools(self.products, self.orders, self.knowledge)
+        return AgentService(tools, Sessions(self.database.redis), gateway)
 
     async def test_gateway_round_trip_and_bound_confirmation(self):
         frames = []
@@ -85,11 +93,11 @@ class ModelGatewayIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply["toolCalls"][0]["name"], "get_order_status")
         reply = await agent.chat(1, ChatRequest(message="现在取消它", conversationId=reply["conversationId"]))
         self.assertEqual(reply["taskStatus"], "awaiting_confirmation")
-        self.assertEqual((await self.store.owned_order(1, self.order_id))["orderStatus"], 0)
+        self.assertEqual((await self.orders.owned_order(1, self.order_id))["orderStatus"], 0)
         self.assertNotIn(reply["confirmation"]["token"], json.dumps(frames))
         confirm = ConfirmRequest(conversationId=reply["conversationId"], token=reply["confirmation"]["token"])
         await agent.confirm(1, confirm)
-        self.assertEqual((await self.store.owned_order(1, self.order_id))["orderStatus"], 2)
+        self.assertEqual((await self.orders.owned_order(1, self.order_id))["orderStatus"], 2)
 
     async def test_provider_cannot_invoke_write_or_override_authenticated_user(self):
         calls = 0
@@ -109,7 +117,7 @@ class ModelGatewayIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply["taskStatus"], "needs_clarification")
         self.assertEqual([call["success"] for call in reply["toolCalls"]], [False, False])
         self.assertNotIn("已取消", reply["message"])
-        self.assertEqual((await self.store.owned_order(1, self.order_id))["orderStatus"], 0)
+        self.assertEqual((await self.orders.owned_order(1, self.order_id))["orderStatus"], 0)
 
     async def test_successful_tool_does_not_hide_unrelated_failure(self):
         calls = 0
@@ -173,7 +181,7 @@ class ModelGatewayIntegration(unittest.IsolatedAsyncioTestCase):
                                           json={"error": "private gateway detail"})
 
                 agent = self.make_agent(upstream_response, timeout=0.1)
-                original_stock = await self.store.one(
+                original_stock = await self.database.one(
                     "SELECT productNum FROM product WHERE ID=:id", id=self.product_id
                 )
                 with patch.object(app.state, "agent", agent, create=True):
@@ -184,8 +192,8 @@ class ModelGatewayIntegration(unittest.IsolatedAsyncioTestCase):
                         response = await client.post("/agent/chat", json={"message": f"取消订单 {self.order_id}"})
                 self.assertEqual(response.status_code, 502)
                 self.assertEqual(response.json(), {"success": False, "message": message})
-                self.assertEqual((await self.store.owned_order(1, self.order_id))["orderStatus"], 0)
-                self.assertEqual(await self.store.one(
+                self.assertEqual((await self.orders.owned_order(1, self.order_id))["orderStatus"], 0)
+                self.assertEqual(await self.database.one(
                     "SELECT productNum FROM product WHERE ID=:id", id=self.product_id
                 ), original_stock)
 

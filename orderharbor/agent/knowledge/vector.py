@@ -9,9 +9,10 @@ from pathlib import Path
 import asyncpg
 import httpx
 
-from .knowledge import BM25, fuse_ranks, rule_units
-from .evaluation import completion_usage, provider_attempt
-from .provider import compact_json, gateway_url
+from ..context import compact_json
+from ..evaluation import completion_usage, provider_attempt
+from ..provider import gateway_url
+from .bm25 import BM25, fuse_ranks, rule_units
 
 logger = logging.getLogger(__name__)
 VECTOR_SIZE = 1536

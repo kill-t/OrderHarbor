@@ -1,6 +1,21 @@
+from __future__ import annotations
+
 import json
+import re
+import secrets
 import time
 from collections import OrderedDict
+from datetime import UTC, datetime, timedelta
+
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import RedisError, TimeoutError as RedisTimeoutError
+
+from ..http import APIError
+from .context import HISTORY_LIMIT, compact_json
+
+SESSION_TTL = 3600
+CONFIRMATION_TTL = 300
+CONVERSATION_MISSING = "conversation not found or does not belong to this user"
 
 
 # The session and pending action share a Redis keyspace scoped to the authenticated user.
@@ -133,3 +148,102 @@ class MemorySessions:
     def drop_children(self, root):
         for suffix in ("pending", "history", "order", "tools"):
             self.entries.pop(f"{root}:{suffix}", None)
+
+
+class Sessions:
+    def __init__(self, redis):
+        self._redis = redis
+        self._memory = MemorySessions()
+
+    async def _call(self, method, *args, **kwargs):
+        if memory_session(args[2] if method == "eval" else args[0]):
+            return self._memory.execute(method, *args, **kwargs)
+        try:
+            return await getattr(self._redis, method)(*args, **kwargs)
+        except RedisError as exc:
+            raise APIError(503, "agent session storage unavailable") from exc
+
+    def conversation(self, user_id: int, conversation_id: str) -> Conversation:
+        if not re.fullmatch(r"(?:m-)?[0-9a-f]{32}", conversation_id):
+            raise APIError(400, CONVERSATION_MISSING)
+        return Conversation(self, user_id, conversation_id)
+
+    async def open(self, user_id: int, conversation_id: str, *, sensitive=False) -> Conversation:
+        is_new = not conversation_id
+        conversation = self.conversation(user_id, conversation_id or secrets.token_hex(16))
+        try:
+            if is_new:
+                exists = await self._call("set", conversation._key, "1", ex=SESSION_TTL)
+            else:
+                exists = await self._call("expire", conversation._key, SESSION_TTL)
+            if not exists:
+                raise APIError(400, CONVERSATION_MISSING)
+            return conversation
+        except APIError as error:
+            if not isinstance(error.__cause__, (RedisConnectionError, RedisTimeoutError)):
+                raise
+            if not is_new and sensitive:
+                raise
+            # Never reuse the Redis conversation ID for a memory session.
+            fallback = self.conversation(user_id, f"m-{secrets.token_hex(16)}")
+            await self._call("set", fallback._key, "1", ex=SESSION_TTL)
+            return fallback
+
+
+class Conversation:
+    def __init__(self, sessions: Sessions, user_id: int, conversation_id: str):
+        self._sessions = sessions
+        self.user_id = user_id
+        self.id = conversation_id
+        self._key = f"orderpilot:python:session:{user_id}:{conversation_id}"
+
+    @property
+    def mode(self) -> str:
+        return "memory" if self.id.startswith("m-") else "redis"
+
+    async def history(self):
+        turns = await self._sessions._call("lrange", f"{self._key}:history", 0, -1)
+        return [json.loads(turn) for turn in turns]
+
+    async def save_turn(self, messages):
+        await self._sessions._call(
+            "eval", SAVE_TURN, 2, self._key, f"{self._key}:history",
+            compact_json(messages), SESSION_TTL, HISTORY_LIMIT,
+        )
+
+    async def order_hint(self) -> int:
+        return int(await self._sessions._call("get", f"{self._key}:order") or 0)
+
+    async def remember_order(self, order_id: int | None):
+        key = f"{self._key}:order"
+        if order_id is None:
+            await self._sessions._call("delete", key)
+        else:
+            await self._sessions._call("set", key, order_id, ex=SESSION_TTL)
+
+    async def pending(self):
+        value = await self._sessions._call("get", f"{self._key}:pending")
+        return json.loads(value) if value else None
+
+    async def prepare_cancellation(self, order_id: int):
+        expiry = datetime.now(UTC) + timedelta(seconds=CONFIRMATION_TTL)
+        confirmation = {"token": secrets.token_urlsafe(24), "action": "cancel_order", "orderId": order_id,
+                        "expiresAt": expiry.isoformat(timespec="seconds").replace("+00:00", "Z")}
+        saved = await self._sessions._call(
+            "eval", SAVE_PENDING, 2, self._key, f"{self._key}:pending", json.dumps(confirmation), CONFIRMATION_TTL,
+        )
+        if not saved:
+            raise APIError(400, CONVERSATION_MISSING)
+        return confirmation
+
+    async def take_confirmation(self, token: str):
+        raw = await self._sessions._call("eval", TAKE_PENDING, 2, self._key, f"{self._key}:pending", token)
+        return json.loads(raw) if raw else None
+
+    async def take_tool_slot(self):
+        return await self._sessions._call("eval", TAKE_TOOL_SLOT, 2, self._key, f"{self._key}:tools")
+
+    async def reset(self):
+        await self._sessions._call(
+            "delete", self._key, *(f"{self._key}:{suffix}" for suffix in ("pending", "order", "history", "tools")),
+        )

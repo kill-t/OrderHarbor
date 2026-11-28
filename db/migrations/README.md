@@ -1,6 +1,6 @@
 # 数据库迁移说明
 
-`db/schema.sql` 适用于全新环境。Python 后端启动时会执行 `orderpilot/migrations.py`，在 MySQL 锁内更新已有数据库：
+`db/schema.sql` 适用于全新环境。Python 后端启动时会执行 `orderharbor/infrastructure/migrations.py`，在 MySQL 锁内更新已有数据库：
 
 - 旧版 `User.HashPassword` 长度不足时扩为 255；
 - 缺少 `quantity` 时新增字段，默认值为 `1`；

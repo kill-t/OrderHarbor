@@ -10,7 +10,7 @@ parser.add_argument("--v2", action="store_true")
 args = parser.parse_args()
 fixtures = root / "tests/fixtures"
 cases = json.loads((fixtures / ("retrieval_v2.json" if args.v2 else "rag_eval.json")).read_text(encoding="utf-8"))
-document_path = root / "orderharbor/data/policies_v2.json" if args.v2 else fixtures / "rag_ablation_documents.json"
+document_path = root / "orderharbor/agent/knowledge/policies_v2.json" if args.v2 else fixtures / "rag_ablation_documents.json"
 documents = json.loads(document_path.read_text(encoding="utf-8"))
 model_name = "BAAI/bge-small-zh-v1.5"
 revision = "7999e1d3359715c523056ef9478215996d62a620"

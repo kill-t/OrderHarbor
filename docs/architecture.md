@@ -6,10 +6,12 @@ FastAPI injects the authenticated user ID into the Agent. The Agent exposes busi
 
 ```text
 HTTP (FastAPI)
-  -> routes.py / agent.py: validate requests and enforce business rules
-  -> storage.py: SQLAlchemy, parameterized MySQL queries and transactions
-  -> Redis: product cache, Agent turns, confirmation and tool rate limit
-  -> knowledge.py / vector_knowledge.py: policy retrieval for the Agent
+  -> business/{users,products,orders}.py: domain routes and operations
+  -> agent/routes.py -> agent/service.py: conversation orchestration
+     -> agent/tools.py -> business/: inventory and order operations
+     -> agent/sessions.py: Redis turns, confirmation and rate limit
+     -> agent/knowledge/: policy retrieval
+  -> infrastructure/: shared connections and MySQL schema migration
 ```
 
 ## Runtime hardening

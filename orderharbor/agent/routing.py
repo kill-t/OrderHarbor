@@ -10,10 +10,17 @@ import httpx
 
 from .context import compact_json, iterate_tools
 from .evaluation import provider_attempt
-from .provider import MAX_GATEWAY_BYTES, TOOL_INPUTS, gateway_url
+from .provider import MAX_GATEWAY_BYTES, gateway_url
+from .sessions import Conversation
+from .tools import TOOL_INPUTS
 
 logger = logging.getLogger(__name__)
 TOOLS = tuple(TOOL_INPUTS)
+CONFIRM = {"确认取消", "确认", "确定取消", "确定", "是的", "退吧", "好", "好的"}
+ABANDON = ("算了", "不取消", "先留着", "放弃")
+ORDER_REFERENCE = ("这单", "那单", "这个", "那个", "它", "刚才")
+STATUS_QUESTION = ("取消了吗", "已取消吗", "是否取消", "取消了没有", "取消了没", "已经取消", "还没确认")
+ORDER_NUMBER = re.compile(r"(?<![0-9-])-?[0-9]{1,19}(?![0-9])")
 ORDER = re.compile(r"(?:订单|order|单号|编号)\s*[#号:：]?\s*([0-9]{1,19})(?![0-9])", re.I)
 PROTECTED = re.compile(r"(?:不要动|不要操作|不能取消|别动|别取消|不要取消)\s*(?:订单)?\s*([0-9]{1,19})(?![0-9])")
 AMBIGUOUS = ("最开始", "刚才", "那笔", "那单", "这单", "前面", "顺便", "另外", "它", "和", "以及", "再")
@@ -259,3 +266,37 @@ class JevRouter:
         except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, TimeoutError, OverflowError) as exc:
             logger.warning("TypeSafe routing fallback: %s", type(exc).__name__)
             return Decision(source="fallback", usage=type_safe_usage(reply))
+
+
+async def choose_local_tool(conversation: Conversation, message: str):
+    positive = PROTECTED.sub("", message)
+    if positive != message and "取消" not in positive:
+        return None, {}
+    message = positive
+    lowered = message.lower()
+    numbers = set(map(int, ORDER_NUMBER.findall(message)))
+    cancel = "取消" in message or "cancel" in lowered
+    status_question = any(word in message for word in STATUS_QUESTION)
+    references_order = any(word in message for word in ORDER_REFERENCE)
+    policy = any(word in message for word in ("退款", "配送", "物流", "地址", "规则", "加急"))
+    if policy and not numbers and not references_order:
+        return "search_knowledge", {"query": message}
+    if cancel or status_question or (numbers and ("订单" in message or "order" in lowered)):
+        if len(numbers) == 1:
+            order_id = next(iter(numbers))
+        elif not numbers and references_order:
+            order_id = await conversation.order_hint()
+        else:
+            order_id = 0
+        if not 0 < order_id < 2**63:
+            return None, {"clarify_order": True}
+        name = "prepare_cancel_order" if cancel and not status_question and not policy else "get_order_status"
+        return name, {"order_id": order_id}
+    if policy:
+        return "search_knowledge", {"query": message}
+    if "订单" in message or "购买" in message or "order" in lowered:
+        return "list_my_orders", {"page": 1, "page_size": 10}
+    if any(word in lowered for word in ("库存", "商品", "product", "stock")):
+        low = any(word in lowered for word in ("不足", "低库存", "少于", "low stock"))
+        return "search_products", {"keyword": "", "low_stock_only": low}
+    return None, {}
