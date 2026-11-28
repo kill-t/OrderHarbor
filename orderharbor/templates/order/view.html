@@ -1,39 +1,46 @@
 {% extends "shared/layout.html" %}
+{% set page = "order" %}
+{% set page_name = "订单管理" %}
 {% block content %}
-<section class="content-grid">
-    <section class="panel">
-        <div class="panel-head">
-            <div>
-                <p class="eyebrow">My Orders</p>
-                <h2>我的订单</h2>
-            </div>
-            <span id="order-count" class="badge">登录后加载</span>
-        </div>
-        <div class="panel-banner">
-            <img src="/assets/img/product-badge.svg" alt="订单管理标识">
-            <p>订单数据仅通过当前登录用户的 Token 查询。待处理订单可以确认或取消，取消后库存会由后端事务自动恢复。</p>
-        </div>
-        <div class="table-wrap">
-            <table class="product-table">
-                <thead><tr><th>订单 ID</th><th>商品 ID</th><th>数量</th><th>状态</th><th>操作</th></tr></thead>
-                <tbody id="order-table-body"><tr><td colspan="5" class="empty-row">请先登录以加载订单。</td></tr></tbody>
+<header class="page-heading">
+    <div><h1>订单管理</h1><p>处理待办订单，或查询过去的订单状态</p></div>
+    <button id="order-refresh" class="action-btn refresh-btn" type="button"><span aria-hidden="true">↻</span> 刷新订单</button>
+</header>
+
+<div class="orders-layout">
+    <section class="surface order-register" aria-labelledby="order-list-title">
+        <header class="surface-header register-header">
+            <div><h2 id="order-list-title">订单记录</h2><p id="order-count" class="quiet-label" aria-live="polite">登录后加载</p></div>
+            <label class="inline-filter">
+                <span class="sr-only">按订单状态筛选</span>
+                <select id="order-state-filter" disabled>
+                    <option value="all">全部状态</option>
+                    <option value="0">待处理</option>
+                    <option value="1">已确认</option>
+                    <option value="2">已取消</option>
+                </select>
+            </label>
+        </header>
+        <p id="order-list-message" class="form-message register-message" role="status"></p>
+        <div class="table-scroll" tabindex="0" role="region" aria-label="订单记录表">
+            <table class="order-table">
+                <thead><tr><th scope="col">订单编号</th><th scope="col">商品编号</th><th scope="col">数量</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead>
+                <tbody id="order-table-body"><tr><td colspan="5" class="empty-state">请先 <a class="quiet-link" href="/user">登录</a> 以加载订单。</td></tr></tbody>
             </table>
         </div>
     </section>
-    <aside class="panel edit-panel">
-        <div class="panel-head"><div><p class="eyebrow">Create Order</p><h2>创建订单</h2></div></div>
-        <form id="order-create-form" class="product-form" method="post" action="/order/create">
+    <aside class="surface editor order-editor" aria-labelledby="order-create-title">
+        <header class="surface-header">
+            <div><h2 id="order-create-title">创建订单</h2><p class="quiet-label">选定商品和数量</p></div>
+        </header>
+        <form id="order-create-form" class="stack-form" method="post" action="/order/create">
             <label><span>商品</span><select id="order-product-id" name="productID" required><option value="">登录后加载商品</option></select></label>
             <label><span>购买数量</span><input type="number" name="quantity" min="1" value="1" required></label>
             <input type="hidden" name="userID" id="order-user-id">
             <input type="hidden" name="orderStatus" value="0">
-            <div class="form-actions"><button class="submit-btn" type="submit">创建待处理订单</button></div>
-            <p id="order-create-message" class="form-message"></p>
+            <button class="submit-btn" type="submit">创建待处理订单</button>
+            <p id="order-create-message" class="form-message" role="status"></p>
         </form>
-        <div class="product-form form-separator">
-            <p class="form-message">每次下单自动生成独立幂等键；同一次请求重试不会重复扣库存。</p>
-            <button id="order-refresh" class="action-btn" type="button">刷新订单</button>
-        </div>
     </aside>
-</section>
+</div>
 {% endblock %}

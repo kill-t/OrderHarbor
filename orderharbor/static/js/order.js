@@ -1,115 +1,152 @@
 document.addEventListener("DOMContentLoaded", function () {
-    var lib = window.ProductLib;
-    var form = document.getElementById("order-create-form");
+    const lib = window.ProductLib;
+    const form = document.getElementById("order-create-form");
     if (!lib || !form) return;
-    var body = document.getElementById("order-table-body");
-    var productSelect = document.getElementById("order-product-id");
-    var orderCount = document.getElementById("order-count");
 
-    function tokenUserID() {
-        var token = lib.getToken();
-        if (!token) return "";
-        try {
-            var encoded = token.split(".")[0];
-            encoded += "=".repeat((4 - encoded.length % 4) % 4);
-            return atob(encoded.replace(/-/g, "+").replace(/_/g, "/")).split(".")[0];
-        } catch (_) { return ""; }
+    const body = document.getElementById("order-table-body");
+    const productSelect = document.getElementById("order-product-id");
+    const orderCount = document.getElementById("order-count");
+    const filter = document.getElementById("order-state-filter");
+    const refresh = document.getElementById("order-refresh");
+    const states = ["待处理", "已确认", "已取消"];
+    const stateStyles = ["is-warning", "is-success", "is-danger"];
+    let orders = [];
+    let total = 0;
+
+    function addCell(row, text, className, caption) {
+        const cell = row.insertCell();
+        cell.textContent = text;
+        if (className) cell.className = className;
+        if (caption) {
+            const label = document.createElement("span");
+            label.className = "cell-caption";
+            label.setAttribute("aria-hidden", "true");
+            label.textContent = caption;
+            cell.prepend(label);
+        }
+        return cell;
     }
-    function message(text, type) { lib.setMessage("order-create-message", text, type); }
-    function statusLabel(value) { return value === 0 ? "待处理" : value === 1 ? "已确认" : "已取消"; }
-    function addCell(row, value) { var cell = document.createElement("td"); cell.textContent = value; row.appendChild(cell); return cell; }
-    function actionButton(text, handler, extraClass) {
-        var button = document.createElement("button");
+
+    function actionButton(text, handler, className = "") {
+        const button = document.createElement("button");
         button.type = "button";
-        button.className = "action-btn " + (extraClass || "");
+        button.className = "action-btn " + className;
         button.textContent = text;
         button.addEventListener("click", handler);
         return button;
     }
-    function renderOrders(items, total) {
-        body.textContent = "";
-        orderCount.textContent = "共 " + total + " 条订单";
-        if (!items || !items.length) {
-            var empty = document.createElement("tr");
-            var cell = document.createElement("td");
+
+    function renderOrders() {
+        const displayed = orders.filter((order) => filter.value === "all" || String(order.orderStatus) === filter.value);
+        body.replaceChildren();
+        orderCount.textContent = "显示 " + displayed.length + " / " + total + " 条订单";
+        if (!displayed.length) {
+            const cell = addCell(body.insertRow(), orders.length ? "没有符合此状态的订单。" : "还没有订单。", "empty-state");
             cell.colSpan = 5;
-            cell.className = "empty-row";
-            cell.textContent = "当前没有订单，可以从右侧创建。";
-            empty.appendChild(cell);
-            body.appendChild(empty);
             return;
         }
-        items.forEach(function (order) {
-            var row = document.createElement("tr");
-            addCell(row, order.id);
-            addCell(row, order.productId);
-            addCell(row, order.quantity);
-            addCell(row, statusLabel(order.orderStatus));
-            var actions = document.createElement("td");
+        for (const order of displayed) {
+            const row = body.insertRow();
+            addCell(row, "#" + order.id, "order-code", "订单编号");
+            addCell(row, "#" + order.productId, "order-code", "商品编号");
+            addCell(row, order.quantity, "", "数量");
+            const chip = document.createElement("span");
+            chip.className = "state-chip " + (stateStyles[order.orderStatus] || "");
+            chip.textContent = states[order.orderStatus] || "未知";
+            row.insertCell().appendChild(chip);
+            const actions = row.insertCell();
             actions.className = "nowrap-col";
-            if (order.orderStatus === 0) {
-                actions.appendChild(actionButton("确认", function () { updateOrder(order.id); }));
-                actions.appendChild(actionButton("取消", function () { cancelOrder(order.id); }, "danger-btn"));
-            } else actions.textContent = "无需操作";
-            row.appendChild(actions);
-            body.appendChild(row);
-        });
+            if (order.orderStatus !== 0) {
+                actions.textContent = "—";
+                continue;
+            }
+            actions.appendChild(actionButton("确认", () => changeOrder(order.id, false)));
+            actions.appendChild(actionButton("取消", () => changeOrder(order.id, true), "danger-btn"));
+        }
     }
-    function loadOrders() {
+
+    async function loadOrders() {
         if (!lib.getToken()) return;
-        lib.requestJSON("/order/list?page=1&pageSize=50").then(function (result) {
-            if (!result.success) { message(result.message || "订单加载失败", "error"); return; }
-            renderOrders(result.data.items, result.data.total);
-        }).catch(function () { message("订单加载失败，请检查服务状态。", "error"); });
+        refresh.disabled = true;
+        try {
+            const response = await lib.requestJSON("/order/list?page=1&pageSize=50");
+            if (!response.success) throw new Error(response.message || "订单加载失败");
+            orders = response.data.items || [];
+            total = response.data.total;
+            filter.disabled = false;
+            renderOrders();
+        } catch (error) {
+            lib.setMessage("order-list-message", error.message || "订单加载失败。", "error");
+        } finally {
+            refresh.disabled = false;
+        }
     }
-    function loadProducts() {
+
+    async function loadProducts() {
         if (!lib.getToken()) return;
-        lib.requestJSON("/product/list?page=1&pageSize=100").then(function (result) {
-            if (!result.success) { message(result.message || "商品加载失败", "error"); return; }
-            productSelect.textContent = "";
-            var placeholder = document.createElement("option");
-            placeholder.value = "";
-            placeholder.textContent = "请选择商品";
-            productSelect.appendChild(placeholder);
-            result.data.items.forEach(function (product) {
-                var option = document.createElement("option");
-                option.value = product.id;
-                option.textContent = product.productName + "（库存 " + product.productNum + "）";
+        try {
+            const response = await lib.requestJSON("/product/list?page=1&pageSize=100");
+            if (!response.success) throw new Error(response.message || "商品加载失败");
+            const selected = productSelect.value;
+            productSelect.replaceChildren(new Option("请选择商品", ""));
+            for (const product of response.data.items) {
+                const option = new Option(product.productName + "（库存 " + product.productNum + "）", product.id);
                 option.disabled = product.productNum <= 0;
-                productSelect.appendChild(option);
-            });
-        });
+                productSelect.add(option);
+            }
+            if ([...productSelect.options].some((option) => option.value === selected && !option.disabled)) {
+                productSelect.value = selected;
+            }
+        } catch (error) {
+            lib.setMessage("order-create-message", error.message || "商品加载失败。", "error");
+        }
     }
-    function updateOrder(id) {
-        var request = new FormData();
-        request.append("id", id);
-        request.append("orderStatus", "1");
-        lib.requestJSON("/order/update", {method: "POST", body: request}).then(function (result) {
-            message(result.message || (result.success ? "订单已确认" : "订单确认失败"), result.success ? "success" : "error");
-            if (result.success) loadOrders();
-        });
+
+    async function changeOrder(id, cancel) {
+        if (cancel && !window.confirm("确认取消订单 #" + id + "？库存将自动恢复。")) return;
+        const payload = new FormData();
+        payload.append("id", id);
+        if (!cancel) payload.append("orderStatus", "1");
+        try {
+            const result = await lib.requestJSON(cancel ? "/order/delete" : "/order/update", {method: "POST", body: payload});
+            if (!result.success) throw new Error(result.message || "订单操作失败");
+            lib.setMessage("order-list-message", cancel ? "订单已取消，库存已恢复。" : "订单已确认。", "success");
+            loadOrders();
+            if (cancel) loadProducts();
+        } catch (error) {
+            lib.setMessage("order-list-message", error.message || "订单操作失败。", "error");
+        }
     }
-    function cancelOrder(id) {
-        if (!window.confirm("确认取消订单 #" + id + " 吗？库存将自动恢复。")) return;
-        var request = new FormData();
-        request.append("id", id);
-        lib.requestJSON("/order/delete", {method: "POST", body: request}).then(function (result) {
-            message(result.message || (result.success ? "订单已取消" : "订单取消失败"), result.success ? "success" : "error");
-            if (result.success) { loadOrders(); loadProducts(); }
-        });
-    }
-    form.addEventListener("submit", function (event) {
+
+    form.addEventListener("submit", async (event) => {
         event.preventDefault();
-        var userID = tokenUserID();
-        if (!userID) { message("请先在用户页登录。", "error"); return; }
+        const userID = lib.tokenUserID();
+        if (!userID) {
+            lib.setMessage("order-create-message", "请先登录。", "error");
+            return;
+        }
         document.getElementById("order-user-id").value = userID;
-        var headers = {"Idempotency-Key": "web-" + Date.now() + "-" + Math.random().toString(36).slice(2, 10)};
-        lib.requestJSON(form.action, {method: "POST", headers: headers, body: new FormData(form)}).then(function (result) {
-            message(result.message || (result.success ? "订单创建成功" : "订单创建失败"), result.success ? "success" : "error");
-            if (result.success) { form.reset(); loadOrders(); loadProducts(); }
-        });
+        const submit = form.querySelector("[type='submit']");
+        submit.disabled = true;
+        try {
+            const headers = {"Idempotency-Key": "web-" + Date.now() + "-" + Math.random().toString(36).slice(2, 10)};
+            const result = await lib.requestJSON(form.action, {method: "POST", headers, body: new FormData(form)});
+            if (!result.success) throw new Error(result.message || "订单创建失败");
+            lib.setMessage("order-create-message", "待处理订单已创建。", "success");
+            form.reset();
+            loadOrders();
+            loadProducts();
+        } catch (error) {
+            lib.setMessage("order-create-message", error.message || "订单创建失败。", "error");
+        } finally {
+            submit.disabled = false;
+        }
     });
-    document.getElementById("order-refresh").addEventListener("click", function () { loadOrders(); loadProducts(); });
-    if (!lib.getToken()) message("请先在用户页面登录后再创建或查看订单。", "error");
-    else { loadOrders(); loadProducts(); }
+
+    filter.addEventListener("change", renderOrders);
+    refresh.addEventListener("click", () => { loadOrders(); loadProducts(); });
+    if (lib.getToken()) {
+        loadOrders();
+        loadProducts();
+    }
 });

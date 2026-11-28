@@ -1,97 +1,63 @@
 {% extends "shared/layout.html" %}
+{% set page = "user" %}
+{% set page_name = "账户设置" %}
 {% block content %}
-<section class="content-grid">
-    <section class="panel">
-        <div class="panel-head">
-            <div>
-                <p class="eyebrow">User Access</p>
-                <h2>用户登录校验</h2>
-            </div>
-            <span class="badge">用户模块</span>
+<div class="account-layout">
+    <section class="account-cover" aria-labelledby="cover-title">
+        <div class="cover-heading">
+            <span class="brand-mark cover-brand" aria-hidden="true"><i></i><i></i><i></i></span>
+            <h1 id="cover-title">订单工作台</h1>
+            <p>登录后，在一个工作台里查看订单、管理库存和使用客服。</p>
         </div>
-
-        <div class="panel-banner">
-            <img src="/assets/img/product-badge.svg" alt="用户模块标识">
-            <p>
-            登录后 Token 会保存在当前浏览器会话中，商品和订单页面会自动使用该登录态访问接口。
-            </p>
-        </div>
-
-        <form id="user-login-form" class="product-form" method="post" action="/user/login">
-            <label>
-                <span>用户名</span>
-                <input type="text" name="userName" id="login-user-name" placeholder="请输入用户名" required>
-            </label>
-
-            <label>
-                <span>密码</span>
-                <input type="password" name="password" id="login-password" placeholder="请输入密码" required>
-            </label>
-
-            <div class="form-actions">
-                <button class="submit-btn" type="submit">验证登录</button>
-            </div>
-            <p id="user-login-message" class="form-message"></p>
-        </form>
+        <nav class="cover-links" aria-label="进入工作台">
+            <a href="/agent"><span class="nav-icon nav-icon--agent" aria-hidden="true"></span>智能客服 <span aria-hidden="true">↗</span></a>
+            <a href="/product/all"><span class="nav-icon nav-icon--product" aria-hidden="true"></span>商品库存 <span aria-hidden="true">↗</span></a>
+            <a href="/order"><span class="nav-icon nav-icon--order" aria-hidden="true"></span>订单管理 <span aria-hidden="true">↗</span></a>
+        </nav>
     </section>
 
-    <aside class="panel edit-panel">
-        <div class="panel-head">
-            <div>
-                <p class="eyebrow">Create User</p>
-                <h2>新增用户</h2>
+    <section class="surface account-panel" aria-label="管理账户">
+        <div class="account-inner">
+            <nav class="account-switcher" aria-label="账户操作">
+                <button type="button" data-account-tab="login" aria-controls="account-login" aria-pressed="true">登录</button>
+                <button type="button" data-account-tab="create" aria-controls="account-create" aria-pressed="false">注册</button>
+                <button type="button" data-account-tab="profile" aria-controls="account-profile" aria-pressed="false" hidden>我的资料</button>
+            </nav>
+            <div id="account-login" data-account-panel="login">
+                <h2 id="account-heading">登录账户</h2>
+                <form id="user-login-form" class="stack-form" method="post" action="/user/login">
+                    <label><span>用户名</span><input type="text" name="userName" id="login-user-name" autocomplete="username" placeholder="请输入用户名" required></label>
+                    <label><span>密码</span><input type="password" name="password" id="login-password" autocomplete="current-password" placeholder="请输入密码" required></label>
+                    <button class="submit-btn" type="submit">验证登录 <span aria-hidden="true">→</span></button>
+                    <p id="user-login-message" class="form-message" role="status"></p>
+                </form>
             </div>
-        </div>
-
-        <form id="user-create-form" class="product-form" method="post" action="/user/create">
-            <label>
-                <span>昵称</span>
-                <input type="text" name="nickName" id="create-nick-name" placeholder="请输入昵称" required>
-            </label>
-
-            <label>
-                <span>用户名</span>
-                <input type="text" name="userName" id="create-user-name" placeholder="请输入用户名" required>
-            </label>
-
-            <label>
-                <span>密码</span>
-                <input type="password" name="password" id="create-password" placeholder="请输入密码" required>
-            </label>
-
-            <div class="form-actions">
-                <button class="submit-btn" type="submit">创建用户</button>
+            <div id="account-create" data-account-panel="create" hidden>
+                <h2>创建账户</h2>
+                <form id="user-create-form" class="stack-form" method="post" action="/user/create">
+                    <label><span>昵称</span><input type="text" name="nickName" id="create-nick-name" autocomplete="nickname" required></label>
+                    <label><span>用户名</span><input type="text" name="userName" id="create-user-name" autocomplete="username" required></label>
+                    <label><span>密码</span><input type="password" name="password" id="create-password" autocomplete="new-password" required></label>
+                    <button class="submit-btn" type="submit">创建账户 <span aria-hidden="true">→</span></button>
+                    <p id="user-create-message" class="form-message" role="status"></p>
+                </form>
             </div>
-            <p id="user-create-message" class="form-message"></p>
-        </form>
-    </aside>
-</section>
-
-<section class="content-grid user-tools">
-    <section class="panel">
-        <div class="panel-head">
-            <div>
-                <p class="eyebrow">My Profile</p>
+            <div id="account-profile" data-account-panel="profile" hidden>
                 <h2>我的资料</h2>
+                <p id="session-message" class="quiet-label" role="status"></p>
+                <form id="user-profile-form" class="stack-form" method="post" action="/user/update">
+                    <input type="hidden" name="id" id="profile-id">
+                    <label><span>昵称</span><input type="text" name="nickName" id="profile-nick-name" autocomplete="nickname" required></label>
+                    <label><span>用户名</span><input type="text" name="userName" id="profile-user-name" autocomplete="username" required></label>
+                    <label>
+                        <span>密码</span>
+                        <input type="password" name="password" id="profile-password" placeholder="填写当前密码或设置新密码" autocomplete="new-password" required>
+                    </label>
+                    <button class="submit-btn" type="submit">保存资料</button>
+                    <p id="user-profile-message" class="form-message" role="status"></p>
+                </form>
             </div>
-            <span class="badge">登录后可编辑</span>
         </div>
-        <form id="user-profile-form" class="product-form" method="post" action="/user/update">
-            <input type="hidden" name="id" id="profile-id">
-            <label><span>昵称</span><input type="text" name="nickName" id="profile-nick-name" required></label>
-            <label><span>用户名</span><input type="text" name="userName" id="profile-user-name" required></label>
-            <label><span>新密码（不修改也需填写当前密码）</span><input type="password" name="password" id="profile-password" placeholder="至少 6 位" required></label>
-            <div class="form-actions"><button class="submit-btn" type="submit">保存资料</button></div>
-            <p id="user-profile-message" class="form-message"></p>
-        </form>
     </section>
-    <aside class="panel edit-panel">
-        <div class="panel-head"><div><p class="eyebrow">Session</p><h2>当前会话</h2></div></div>
-        <div class="product-form">
-            <p id="session-message" class="form-message">请先登录，登录成功后可以进入商品和订单页面。</p>
-            <a class="primary-link" href="/product/all">进入商品管理</a>
-            <a class="primary-link secondary-link" href="/order">进入订单管理</a>
-        </div>
-    </aside>
-</section>
+</div>
 {% endblock %}

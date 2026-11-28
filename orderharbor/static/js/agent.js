@@ -1,164 +1,207 @@
 document.addEventListener("DOMContentLoaded", function () {
-    var form = document.getElementById("agent-form");
+    const form = document.getElementById("agent-form");
     if (!form) return;
 
-    var lib = window.ProductLib;
-    var input = document.getElementById("agent-input");
-    var messages = document.getElementById("agent-messages");
-    var traces = document.getElementById("agent-traces");
-    var send = document.getElementById("agent-send");
-    var conversationID = "";
+    const lib = window.ProductLib;
+    const input = document.getElementById("agent-input");
+    const messages = document.getElementById("agent-messages");
+    const traces = document.getElementById("agent-traces");
+    const mode = document.getElementById("agent-mode");
+    const reset = document.getElementById("agent-reset");
+    const controls = [reset, document.getElementById("agent-send"), ...document.querySelectorAll("[data-prompt]")];
+    let busy = false;
+    let conversationID = "";
+    let confirmationBox = null;
+
+    function setBusy(value) {
+        busy = value;
+        for (const control of controls) control.disabled = value;
+        if (confirmationBox) confirmationBox.querySelector("button").disabled = value;
+    }
 
     function addMessage(role, text) {
-        var item = document.createElement("article");
+        const item = document.createElement("article");
         item.className = "chat-message " + role;
-        var label = document.createElement("span");
+        const label = document.createElement("span");
         label.className = "chat-role";
-        label.textContent = role === "user" ? "你" : "客服 Agent";
-        var content = document.createElement("p");
+        label.textContent = role === "user" ? "你" : "订单客服";
+        const content = document.createElement("p");
         content.textContent = text;
-        item.appendChild(label);
-        item.appendChild(content);
+        item.append(label, content);
         messages.appendChild(item);
         messages.scrollTop = messages.scrollHeight;
         return item;
     }
 
-    function showTraces(items, usage) {
-        items = items || [];
-        var duration = items.reduce(function (total, item) { return total + (item.durationMs || 0); }, 0);
+    function showTraces(items = [], usage = {}) {
+        const duration = items.reduce((total, item) => total + (item.durationMs || 0), 0);
         document.getElementById("agent-tool-count").textContent = String(items.length);
         document.getElementById("agent-tool-duration").textContent = duration + " ms";
-        document.getElementById("agent-token-count").textContent = String(usage && usage.totalTokens || 0);
-        if (!items || !items.length) return;
-        traces.textContent = "";
-        items.forEach(function (trace) {
-            var item = document.createElement("section");
-            item.className = "trace-item";
-            var head = document.createElement("div");
+        document.getElementById("agent-token-count").textContent = String(usage.totalTokens || 0);
+        traces.replaceChildren();
+        if (!items.length) {
+            const empty = document.createElement("p");
+            empty.className = "trace-empty";
+            empty.textContent = "本轮没有工具调用。";
+            traces.appendChild(empty);
+            return;
+        }
+        for (const trace of items) {
+            const item = document.createElement("details");
+            item.className = "trace-item" + (trace.success ? "" : " is-failed");
+            const head = document.createElement("summary");
             head.className = "trace-head";
-            var name = document.createElement("strong");
+            const name = document.createElement("strong");
             name.textContent = trace.name;
-            var duration = document.createElement("span");
-            duration.textContent = trace.durationMs + " ms";
-            head.appendChild(name);
-            head.appendChild(duration);
-            var body = document.createElement("pre");
+            const durationLabel = document.createElement("span");
+            durationLabel.textContent = trace.durationMs + " ms";
+            head.append(name, durationLabel);
+            const body = document.createElement("pre");
             body.textContent = JSON.stringify({arguments: trace.arguments, result: trace.result}, null, 2);
-            item.appendChild(head);
-            item.appendChild(body);
+            item.append(head, body);
             traces.appendChild(item);
-        });
+        }
     }
 
-    function refreshMetrics() {
+    async function refreshMetrics() {
         if (!lib.getToken()) return;
-        lib.requestJSON("/agent/metrics").then(function (result) {
+        try {
+            const result = await lib.requestJSON("/agent/metrics");
             if (!result.success || !result.data) return;
-            var data = result.data;
-            var total = Number(data.requests || 0);
-            var success = Number(data.successfulRequests || 0);
-            document.getElementById("agent-success-rate").textContent = total ? Math.round(success * 1000 / total) / 10 + "%" : "0%";
+            const data = result.data;
+            const total = Number(data.requests || 0);
+            const successful = Number(data.successfulRequests || 0);
+            document.getElementById("agent-success-rate").textContent = total ? Math.round(successful * 1000 / total) / 10 + "%" : "0%";
             document.getElementById("agent-tool-failures").textContent = String(data.toolFailures || 0);
             document.getElementById("agent-total-tokens").textContent = String(data.totalTokens || 0);
             document.getElementById("agent-average-latency").textContent = Math.round(Number(data.averageLatencyMs || 0)) + " ms";
             document.getElementById("agent-confirmations").textContent = String(data.confirmations || 0);
-        });
+        } catch (_) {
+            // A temporary metrics failure does not interrupt the conversation.
+        }
+    }
+
+    function clearConfirmation() {
+        if (confirmationBox) confirmationBox.remove();
+        confirmationBox = null;
     }
 
     function addConfirmation(confirmation) {
-        if (!confirmation) return;
-        var box = document.createElement("div");
+        clearConfirmation();
+        const box = document.createElement("div");
         box.className = "confirmation-bar";
-        var text = document.createElement("span");
-        text.textContent = "确认取消订单 " + confirmation.orderId + "？";
-        var button = document.createElement("button");
+        const label = document.createElement("span");
+        label.textContent = "确认取消订单 " + confirmation.orderId + "？";
+        const button = document.createElement("button");
         button.className = "danger-confirm-btn";
         button.type = "button";
         button.textContent = "确认取消";
-        button.addEventListener("click", function () {
-            button.disabled = true;
-            lib.requestJSON("/agent/confirm", {
-                method: "POST",
-                headers: {"Content-Type": "application/json"},
-                body: JSON.stringify({conversationId: conversationID, token: confirmation.token})
-            }).then(function (result) {
+        button.addEventListener("click", async () => {
+            if (busy) return;
+            setBusy(true);
+            try {
+                const result = await lib.requestJSON("/agent/confirm", {
+                    method: "POST",
+                    headers: {"Content-Type": "application/json"},
+                    body: JSON.stringify({conversationId: conversationID, token: confirmation.token})
+                });
                 if (!result.success) throw new Error(result.message || "操作失败");
-                box.remove();
+                clearConfirmation();
                 addMessage("assistant", result.data.message);
                 showTraces(result.data.toolCalls, result.data.usage);
                 refreshMetrics();
-            }).catch(function (error) {
-                button.disabled = false;
-                text.textContent = error.message;
-            });
+            } catch (error) {
+                label.textContent = error.message || "确认失败。";
+            } finally {
+                setBusy(false);
+            }
         });
-        box.appendChild(text);
-        box.appendChild(button);
+        box.append(label, button);
+        confirmationBox = box;
         messages.appendChild(box);
         messages.scrollTop = messages.scrollHeight;
     }
 
-    function sendMessage(text) {
+    async function sendMessage(text) {
+        if (busy) return;
         if (!lib.getToken()) {
-            addMessage("assistant", "请先在用户页登录，再使用客服 Agent。");
+            addMessage("assistant", "请先登录，再使用智能客服。");
             return;
         }
+        setBusy(true);
         addMessage("user", text);
-        var loading = addMessage("assistant", "正在分析并调用业务工具...");
-        send.disabled = true;
-        lib.requestJSON("/agent/chat", {
-            method: "POST",
-            headers: {"Content-Type": "application/json"},
-            body: JSON.stringify({conversationId: conversationID, message: text})
-        }).then(function (result) {
+        const loading = addMessage("assistant", "正在处理…");
+        try {
+            const result = await lib.requestJSON("/agent/chat", {
+                method: "POST",
+                headers: {"Content-Type": "application/json"},
+                body: JSON.stringify({conversationId: conversationID, message: text})
+            });
+            if (!result.success) throw new Error(result.message || "客服请求失败");
             loading.remove();
-            if (!result.success) throw new Error(result.message || "Agent 请求失败");
+            if (result.data.conversationId !== conversationID ||
+                result.data.toolCalls.some((item) => item.name === "cancel_my_pending_order")) {
+                clearConfirmation();
+            }
             conversationID = result.data.conversationId;
             addMessage("assistant", result.data.message);
             showTraces(result.data.toolCalls, result.data.usage);
-            addConfirmation(result.data.confirmation);
+            if (result.data.confirmation) addConfirmation(result.data.confirmation);
             refreshMetrics();
-        }).catch(function (error) {
+        } catch (error) {
             loading.remove();
-            addMessage("assistant", error.message);
-        }).finally(function () {
-            send.disabled = false;
-            input.focus();
-        });
+            addMessage("assistant", error.message || "请求失败，请稍后重试。");
+        } finally {
+            setBusy(false);
+        }
     }
 
-    form.addEventListener("submit", function (event) {
+    form.addEventListener("submit", (event) => {
         event.preventDefault();
-        var text = input.value.trim();
-        if (!text) return;
-        input.value = "";
+        const text = input.value.trim();
+        if (!text || busy) return;
+        if (lib.getToken()) input.value = "";
         sendMessage(text);
     });
 
-    document.querySelectorAll("[data-prompt]").forEach(function (button) {
-        button.addEventListener("click", function () { sendMessage(button.dataset.prompt); });
+    document.querySelectorAll("[data-prompt]").forEach((button) => {
+        button.addEventListener("click", () => sendMessage(button.dataset.prompt));
     });
 
-    document.getElementById("agent-reset").addEventListener("click", function () {
-        var oldID = conversationID;
+    reset.addEventListener("click", () => {
+        const oldID = conversationID;
         conversationID = "";
-        messages.innerHTML = '<article class="chat-message assistant"><span class="chat-role">客服 Agent</span><p>新会话已开始。需要我查询订单还是商品库存？</p></article>';
-        traces.innerHTML = '<p class="muted-text">Agent 调用业务工具后，将在这里展示参数、结果与耗时。</p>';
-        showTraces([], {});
-        if (oldID) lib.requestJSON("/agent/reset", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({conversationId: oldID})});
+        clearConfirmation();
+        messages.replaceChildren();
+        addMessage("assistant", "新会话已开始。你想查订单、库存还是配送规则？");
+        showTraces();
+        input.value = "";
+        if (oldID) {
+            lib.requestJSON("/agent/reset", {
+                method: "POST", headers: {"Content-Type": "application/json"},
+                body: JSON.stringify({conversationId: oldID})
+            }).catch(() => {});
+        }
     });
+
+    function updateMode(text, ready) {
+        mode.textContent = text;
+        mode.classList.toggle("is-ready", ready);
+        mode.classList.toggle("is-offline", !ready);
+    }
 
     if (!lib.getToken()) {
-        document.getElementById("agent-mode").textContent = "需要登录";
-        document.getElementById("agent-model").textContent = "";
+        updateMode("需要登录", false);
         return;
     }
-    lib.requestJSON("/agent/status").then(function (result) {
-        if (!result.success) return;
-        var provider = {grok: "Grok", deepseek: "DeepSeek"}[result.data.provider] || result.data.provider;
-        document.getElementById("agent-mode").textContent = result.data.mode === "live" ? provider + " 在线" : "本地演示";
+    lib.requestJSON("/agent/status").then((result) => {
+        if (!result.success) {
+            updateMode(result.httpStatus === 401 ? "需要登录" : "状态不可用", false);
+            return;
+        }
+        const provider = {grok: "Grok", deepseek: "DeepSeek"}[result.data.provider] || result.data.provider;
+        updateMode(result.data.mode === "live" ? provider + " 在线" : "本地演示", true);
         document.getElementById("agent-model").textContent = result.data.model;
-    });
+    }).catch(() => updateMode("状态不可用", false));
     refreshMetrics();
 });

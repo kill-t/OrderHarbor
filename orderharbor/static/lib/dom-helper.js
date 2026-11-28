@@ -19,6 +19,7 @@ window.ProductLib = {
 	refreshAuthStatus: function () {
 		var status = document.getElementById("auth-status");
 		var logout = document.getElementById("logout-btn");
+		var login = document.getElementById("login-link");
 		var loggedIn = !!this.getToken();
 		if (status) {
 			status.textContent = loggedIn ? "已登录" : "未登录";
@@ -27,12 +28,24 @@ window.ProductLib = {
 		if (logout) {
 			logout.hidden = !loggedIn;
 		}
+		if (login) {
+			login.hidden = loggedIn;
+		}
 	},
+    tokenUserID: function () {
+        var payload = this.getToken().split(".")[0];
+        try {
+            payload += "=".repeat((4 - payload.length % 4) % 4);
+            return atob(payload.replace(/-/g, "+").replace(/_/g, "/")).split(".")[0];
+        } catch (_) {
+            return "";
+        }
+    },
     // setValue 根据元素 id 设置表单值。
     setValue: function (id, value) {
         var node = document.getElementById(id);
         if (node) {
-            node.value = value || "";
+            node.value = value ?? "";
         }
     },
 

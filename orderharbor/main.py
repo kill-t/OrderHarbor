@@ -8,6 +8,7 @@ from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException
+from starlette.responses import RedirectResponse
 from starlette.staticfiles import StaticFiles
 from starlette.templating import Jinja2Templates
 
@@ -107,6 +108,11 @@ async def ready(request: Request):
     return success("ready")
 
 
+@app.get("/", include_in_schema=False)
+async def home():
+    return RedirectResponse("/agent")
+
+
 @app.get("/user")
 async def user_page(request: Request):
     return templates.TemplateResponse(request, "user/view.html")
@@ -131,4 +137,4 @@ async def product_page(request: Request):
 async def agent_page(request: Request):
     if "text/html" not in request.headers.get("Accept", ""):
         current_user(request)
-    return templates.TemplateResponse(request, "agent/view.html", {"title": "订单客服 Agent"})
+    return templates.TemplateResponse(request, "agent/view.html")

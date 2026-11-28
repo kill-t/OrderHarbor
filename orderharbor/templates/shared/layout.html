@@ -2,37 +2,46 @@
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
-    <meta http-equiv="X-UA-Compatible" content="IE=edge">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{{ title | default("商品后台管理") }} | OrderHarbor</title>
-    <link rel="stylesheet" href="/assets/css/product.css">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ page_name }} · OrderHarbor</title>
+    <link rel="stylesheet" href="/assets/css/harbor.css">
+    <script defer src="/assets/lib/dom-helper.js"></script>
+    <script defer src="/assets/js/{{ page }}.js"></script>
 </head>
 <body>
-<div class="page-shell">
-    <header class="topbar">
-        <div>
-            <p class="eyebrow">OrderHarbor</p>
-            <h1>商品后台管理</h1>
-        </div>
-        <nav class="topbar-nav">
-            <a href="/agent">AI 客服</a>
-            <a href="/product/all">商品</a>
-            <a href="/order">订单</a>
-            <a href="/user">用户</a>
-            <span id="auth-status" class="auth-status">未登录</span>
-            <button id="logout-btn" class="action-btn logout-btn" type="button" hidden>退出</button>
+<a class="skip-link" href="#main-content">跳到主要内容</a>
+<div class="app-shell">
+    <aside class="rail" aria-label="工作台导航">
+        <a class="brand" href="/agent" aria-label="OrderHarbor 工作台">
+            <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span>OrderHarbor</span>
+        </a>
+        <nav class="rail-links" aria-label="主导航">
+            {% for key, label, href in [('agent', '智能客服', '/agent'), ('product', '商品库存', '/product/all'), ('order', '订单管理', '/order'), ('user', '账户设置', '/user')] %}
+            <a href="{{ href }}"{% if key == page %} aria-current="page"{% endif %}>
+                <span class="nav-icon nav-icon--{{ key }}" aria-hidden="true"></span>
+                <span>{{ label }}</span>
+            </a>
+            {% endfor %}
         </nav>
-    </header>
-
-    <main class="page-content">
-        {% block content %}{% endblock %}
-    </main>
+    </aside>
+    <div class="main-shell">
+        <header class="utility-bar">
+            <div class="breadcrumb">
+                <a href="/agent">工作台</a>
+                <span aria-hidden="true">/</span>
+                <strong>{{ page_name }}</strong>
+            </div>
+            <div class="utility-account">
+                <span id="auth-status" class="auth-status" role="status">未登录</span>
+                {% if page != 'user' %}<a id="login-link" class="quiet-link" href="/user">登录</a>{% endif %}
+                <button id="logout-btn" class="text-button" type="button" hidden>退出</button>
+            </div>
+        </header>
+        <main id="main-content" class="workspace">
+            {% block content %}{% endblock %}
+        </main>
+    </div>
 </div>
-
-<script src="/assets/lib/dom-helper.js"></script>
-<script src="/assets/js/product.js"></script>
-<script src="/assets/js/user.js"></script>
-<script src="/assets/js/order.js"></script>
-<script src="/assets/js/agent.js"></script>
 </body>
 </html>

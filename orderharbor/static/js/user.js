@@ -1,89 +1,88 @@
 document.addEventListener("DOMContentLoaded", function () {
-    var lib = window.ProductLib;
-    var loginForm = document.getElementById("user-login-form");
-    var createForm = document.getElementById("user-create-form");
+    const lib = window.ProductLib;
+    const loginForm = document.getElementById("user-login-form");
+    const createForm = document.getElementById("user-create-form");
+    const profileForm = document.getElementById("user-profile-form");
+    if (!lib || !loginForm) return;
 
-    if (!lib || (!loginForm && !createForm)) {
-        return;
+    const tabs = [...document.querySelectorAll("[data-account-tab]")];
+    const panels = [...document.querySelectorAll("[data-account-panel]")];
+    const profileTab = tabs.find((tab) => tab.dataset.accountTab === "profile");
+
+    function showTab(name) {
+        if (name === "profile" && !lib.getToken()) name = "login";
+        for (const tab of tabs) {
+            tab.setAttribute("aria-pressed", String(tab.dataset.accountTab === name));
+        }
+        for (const panel of panels) {
+            panel.hidden = panel.dataset.accountPanel !== name;
+        }
     }
 
-    if (loginForm) {
-        loginForm.addEventListener("submit", function (event) {
-            event.preventDefault();
-
-            lib.requestJSON(loginForm.action, {
-                method: "POST",
-                body: new FormData(loginForm)
-            })
-                .then(function (result) {
-                    if (result.success) {
-                        lib.setToken(result.data && result.data.token);
-                        lib.setMessage("user-login-message", "登录校验通过，用户：" + result.data.userName, "success");
-                        loadProfile();
-                        return;
-                    }
-
-                    lib.setMessage("user-login-message", result.message || "登录失败", "error");
-                })
-                .catch(function () {
-                    lib.setMessage("user-login-message", "登录请求失败", "error");
-                });
-        });
-    }
-
-    if (createForm) {
-        createForm.addEventListener("submit", function (event) {
-            event.preventDefault();
-
-            lib.requestJSON(createForm.action, {
-                method: "POST",
-                body: new FormData(createForm)
-            })
-                .then(function (result) {
-                    if (result.success) {
-                        lib.setMessage("user-create-message", "用户创建成功：" + result.data.userName, "success");
-                        createForm.reset();
-                        return;
-                    }
-
-                    lib.setMessage("user-create-message", result.message || "创建失败", "error");
-                })
-                .catch(function () {
-                    lib.setMessage("user-create-message", "创建请求失败", "error");
-                });
-        });
-    }
-
-    var profileForm = document.getElementById("user-profile-form");
-    function loadProfile() {
-        var token = lib.getToken();
-        if (!token) return;
-        var payload = token.split(".")[0];
-        // 用户 ID 在签名 token 的 payload 中，实际资料仍从后端读取。
+    async function loadProfile() {
+        const id = lib.tokenUserID();
+        if (!id) return;
         try {
-            payload += "=".repeat((4 - payload.length % 4) % 4);
-            var decoded = atob(payload.replace(/-/g, "+").replace(/_/g, "/"));
-            var id = decoded.split(".")[0];
-            lib.requestJSON("/user/" + id).then(function (result) {
-                if (!result.success || !result.data) return;
-                lib.setValue("profile-id", result.data.id);
-                lib.setValue("profile-nick-name", result.data.nickName);
-                lib.setValue("profile-user-name", result.data.userName);
-                lib.setMessage("session-message", "已登录用户：" + result.data.userName, "success");
-            });
-        } catch (_) {}
+            const result = await lib.requestJSON("/user/" + id);
+            if (!result.success || !result.data) throw new Error(result.message || "资料加载失败。");
+            lib.setValue("profile-id", result.data.id);
+            lib.setValue("profile-nick-name", result.data.nickName);
+            lib.setValue("profile-user-name", result.data.userName);
+            document.getElementById("session-message").textContent = "当前账户：" + result.data.userName;
+        } catch (error) {
+            lib.setMessage("user-profile-message", error.message, "error");
+            if (!lib.getToken()) {
+                profileTab.hidden = true;
+                showTab("login");
+                lib.setMessage("user-login-message", "请重新登录。", "error");
+            }
+        }
     }
 
-    if (profileForm) {
-        profileForm.addEventListener("submit", function (event) {
+    function bindAccountForm(form, messageId, afterSuccess) {
+        form.addEventListener("submit", async (event) => {
             event.preventDefault();
-            lib.requestJSON(profileForm.action, {method: "POST", body: new FormData(profileForm)})
-                .then(function (result) {
-                    lib.setMessage("user-profile-message", result.message || (result.success ? "保存成功" : "保存失败"), result.success ? "success" : "error");
-                    if (result.success) loadProfile();
-                });
+            const submit = form.querySelector("[type='submit']");
+            submit.disabled = true;
+            lib.setMessage(messageId, "");
+            try {
+                const result = await lib.requestJSON(form.action, {method: "POST", body: new FormData(form)});
+                if (!result.success) throw new Error(result.message || "请求失败，请稍后重试。");
+                afterSuccess(result);
+            } catch (error) {
+                lib.setMessage(messageId, error.message || "请求失败，请稍后重试。", "error");
+            } finally {
+                submit.disabled = false;
+            }
         });
     }
 
-    if (lib.getToken()) loadProfile();
+    bindAccountForm(loginForm, "user-login-message", (result) => {
+        lib.setToken(result.data.token);
+        loginForm.elements.password.value = "";
+        profileTab.hidden = false;
+        showTab("profile");
+        loadProfile();
+    });
+
+    bindAccountForm(createForm, "user-create-message", (result) => {
+        createForm.reset();
+        loginForm.elements.userName.value = result.data.userName;
+        lib.setMessage("user-create-message", "账户已创建，可切换到登录。", "success");
+    });
+
+    bindAccountForm(profileForm, "user-profile-message", () => {
+        profileForm.elements.password.value = "";
+        lib.setMessage("user-profile-message", "资料已保存。", "success");
+        loadProfile();
+    });
+
+    for (const tab of tabs) {
+        tab.addEventListener("click", () => showTab(tab.dataset.accountTab));
+    }
+    if (lib.getToken()) {
+        profileTab.hidden = false;
+        showTab("profile");
+        loadProfile();
+    }
 });
