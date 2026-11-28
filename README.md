@@ -1,88 +1,78 @@
-# OrderHarbor · 电商订单智能客服 Agent
+# OrderHarbor
 
-后端使用 **Python 3.12 + FastAPI**。MySQL 保存用户、商品和订单，Redis 保存缓存、客服会话和待确认操作。客服支持本地演示和兼容 Chat Completions 的模型网关。
+OrderHarbor 是一个独立的 Python 电商订单与智能客服项目。你可以在网页上管理商品和订单，通过客服查询库存、订单状态与配送规则，并在二次确认后取消订单、恢复库存。
 
-- [客服能力](#客服能力)
-- [运行与配置](#运行与配置)
-- [接口与代码入口](#接口与代码入口)
-- [测试](#测试)
+**技术栈** · Python 3.12 · FastAPI · Jinja2 · MySQL 8 · Redis 7 · Docker Compose
 
-## 客服能力
+## 快速启动
 
-| 能力 | 实现与安全边界 |
-| --- | --- |
-| 查询商品、低库存商品 | `search_products`，由业务服务查询，不是模型编造库存 |
-| 查询本人订单列表 | `list_my_orders`，身份来自后端鉴权，不接受模型指定用户 |
-| 查询订单状态 | `get_order_status`，业务层再次校验归属 |
-| 申请取消订单 | `prepare_cancel_order`，只准备确认操作，不立即修改订单 |
-| 用户确认取消 | 后端验证单次、5 分钟有效且绑定用户/会话的令牌，再执行取消返库事务 |
-| 售后和配送政策问答 | `search_knowledge`；默认使用 BM25，可开启 pgvector 与 RRF |
-| 失败与人工转接 | 投诉、模型重复调用或达到工具调用上限时返回人工交接信息 |
+先安装并启动 Docker Desktop，或者准备带 Compose 插件的 Docker Engine。默认演示模式在本地查询业务数据，无需模型 API Key。
 
-“转人工”目前是返回交接信息，尚未接入真实坐席平台；不提供支付退款、实际退货、修改地址、发票或物流轨迹查询接口。知识库为模拟电商政策，不是实际商户承诺。
-
-## 运行与配置
-
-在仓库根目录启动 Docker Desktop，再执行以下命令。
-
-```powershell
-if (-not (Test-Path .env)) { Copy-Item .env.example .env }
-docker compose up -d --build --wait
+```sh
+git clone https://github.com/kill-t/OrderHarbor.git
+cd OrderHarbor
 ```
 
-Windows 也可以用 `./start-local.ps1` 启动、`./stop-local.ps1` 停止，或按 [本机启动说明](LOCAL_SETUP.md) 单独启动 Python API。演示账号为 `demo / demo123456`。部署前设置独立的 `AUTH_SECRET` 并更新演示账号密码。
+首次启动时复制配置模板。已有 `.env` 时保留其中的配置。
 
-| 地址 | 用途 |
+| 环境 | 复制配置 |
 | --- | --- |
-| http://127.0.0.1:8080/user | 登录 |
-| http://127.0.0.1:8080/agent | 客服对话、工具结果、取消确认 |
-| http://127.0.0.1:8080/order | 订单管理 |
-| http://127.0.0.1:8080/product/all | 商品管理 |
-| `GET /health`、`GET /ready` | 存活与数据库就绪检查 |
+| Windows PowerShell | `Copy-Item .env.example .env` |
+| macOS / Linux | `cp .env.example .env` |
 
-默认 MySQL 和 Redis 分别绑定 `127.0.0.1:13307` 和 `127.0.0.1:16379`。可用 `ORDERHARBOR_API_PORT`、`ORDERHARBOR_MYSQL_PORT`、`ORDERHARBOR_REDIS_PORT` 调整宿主机端口。若 8080 已被占用，可在 `.env` 设置 `ORDERHARBOR_API_PORT=8081`。
+```sh
+docker compose up -d --build --wait --wait-timeout 300
+```
 
-示例配置使用本地模式。真实模型可在本机 `.env` 设置 `AI_PROVIDER`、`AI_API_KEY`、`AI_BASE_URL` 和 `AI_MODEL`，也支持 `LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL`。
+打开 [登录页面](http://127.0.0.1:8080/user)，使用本地演示账号 **demo** 和密码 **demo123456**。可以通过 [就绪检查](http://127.0.0.1:8080/ready) 确认 API 已连接数据库。8080 端口被占用时，可在 `.env` 中设置 `ORDERHARBOR_API_PORT=8081`，并改用 8081 访问页面。
 
-上下文策略、规则路由、可选 TypeSafe Jev 与向量检索的配置见 [Python 后端配置](docs/configuration.md#python-后端配置)。
+运行 `docker compose stop` 可停止服务，数据继续保存在 Compose 数据卷中。Windows 本机开发方式见 [本机启动说明](LOCAL_SETUP.md)。
 
-## 接口与代码入口
+## 操作演示
 
-客服 JSON 接口使用登录返回的 `Authorization: Bearer <token>`：
+截图使用独立演示数据库。页面中的订单号会随实际数据变化。
 
-| 接口 | 用途 |
+### 1. 创建待处理订单
+
+登录后打开 [订单管理](http://127.0.0.1:8080/order)。在右侧选择商品、输入数量，点击 **创建待处理订单**。在订单列表记下新订单的编号。
+
+![订单管理页面展示待处理订单与创建表单](docs/screenshots/orders.png)
+
+### 2. 用智能客服查询和取消订单
+
+打开 [智能客服](http://127.0.0.1:8080/agent)。点击 **最近订单**、**低库存商品** 或 **配送规则**，右侧可以查看工具结果。需要取消时，发送「取消订单 1」，将 1 换成刚创建的订单号。
+
+核对订单号后点击 **确认取消**。完成后可以回到订单页查看「已取消」状态，并在 [商品管理](http://127.0.0.1:8080/product/all) 查看返库后的库存。
+
+![智能客服展示取消申请、确认按钮和本轮工具结果](docs/screenshots/agent-confirmation.png)
+
+## 功能与模块
+
+| 功能 | 实现 |
 | --- | --- |
-| `POST /agent/chat` | `{"message":"我的订单有哪些？","conversationId":"可省略"}` |
-| `POST /agent/confirm` | 提交响应中的 `conversationId` 和确认 `token` |
-| `POST /agent/reset` | `{"conversationId":"..."}` |
-| `GET /agent/status` | 当前 Provider、模型和模式 |
-| `GET /agent/metrics` | 请求、工具、Token 与路由计数 |
+| 商品与订单管理 | MySQL 保存业务数据。下单、取消和库存变更使用数据库事务。 |
+| 智能客服 | 查询本人订单、库存和业务规则。客服确认令牌绑定用户和会话，单次有效，5 分钟后过期。 |
+| 知识检索 | 默认 BM25，可启用 pgvector 与 RRF 混合检索。配送和售后规则使用演示语料。 |
+| 会话与异常处理 | Redis 保存对话、订单事实和工具去重记录。模型或工具故障可返回人工交接信息。 |
+
+客服会生成交接信息，供接入坐席系统时使用。
 
 ```text
 orderharbor/
-  main.py                 FastAPI 入口与依赖装配
-  web.py                  页面路由与模板
-  agent/
-    routes.py             客服 HTTP 接口
-    models.py             对话、确认和重置请求
-    service.py            对话编排与二次确认
-    sessions.py           Redis 会话、确认令牌、工具去重与内存降级
-    state.py              已核实的订单事实及跨轮状态
-    tools.py              工具参数和执行业务
-    routing.py            本地规则与 TypeSafe Jev
-    provider.py           主模型网关与请求预算
-    context.py            历史压缩与摘要
-    evaluation.py         模型调用计量
-    knowledge/            政策语料、BM25、向量检索与 RRF
-  business/
-    users.py              登录与用户资料
-    products.py           商品、库存与缓存
-    orders.py             下单、订单状态与返库事务
-  infrastructure/
-    database.py           MySQL、Redis 连接和公共查询
-    migrations.py         MySQL 表迁移
+  main.py          FastAPI 入口与依赖装配
+  web.py           页面路由
+  agent/           对话编排、工具、会话、模型路由和知识检索
+  business/        用户、商品、订单和库存业务
+  infrastructure/ MySQL、Redis 和数据库迁移
+  templates/       Jinja2 页面
+  static/          CSS 和浏览器脚本
+docs/              架构、配置和 API 说明
+tests/             接口、浏览器及客服评测
 ```
 
-## 测试
+## 配置与开发
 
-接口、订单并发、模拟网关、浏览器回归与 Python 评测命令见 [测试说明](tests/README.md)。默认 CI 使用本地模型运行 Python 测试。
+- **模型网关** 可在本机 `.env` 设置 `AI_PROVIDER`、`AI_BASE_URL`、`AI_MODEL` 和 `AI_API_KEY`。DeepSeek、TypeSafe Jev、向量检索和上下文预算见 [配置说明](docs/configuration.md)。
+- **接口** 查看运行时的 [Swagger 文档](http://127.0.0.1:8080/docs) 或 [OpenAPI 文件](docs/openapi.yaml)。调用 `/agent/chat` 和 `/agent/confirm` 时使用登录返回的 Bearer Token。
+- **测试** 接口检查、模拟网关集成测试、Playwright 和离线评测见 [测试说明](tests/README.md)。
+- **部署** 将模型密钥和数据库凭据保存在本机 `.env` 或部署环境中。部署到可被其他人访问的环境前，请更换 `AUTH_SECRET`、数据库密码及演示账号密码。

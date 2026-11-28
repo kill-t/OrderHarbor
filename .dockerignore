@@ -13,3 +13,10 @@ coverage.out
 
 .venv
 .env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.sqlite
+*.sqlite3
